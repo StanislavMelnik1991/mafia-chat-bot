@@ -463,3 +463,92 @@ class PlayerStatsOut(BaseModel):
     rated_games: int
     avg_skill_points: float | None
     total_points: float
+
+
+# --------------------------------------------------------------------------- #
+# Акторы: сотрудники и токены (управление — только owner)
+# --------------------------------------------------------------------------- #
+
+StaffRole = Literal["owner", "staff"]
+
+
+class StaffIn(BaseModel):
+    """Тело POST /api/staff: карточка сотрудника (создать или обновить)."""
+
+    tg_id: int = Field(gt=0)
+    name: str = Field(min_length=1, max_length=200)
+    role: StaffRole
+    active: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("имя сотрудника не может быть пустым")
+        return cleaned
+
+
+class StaffPatch(BaseModel):
+    """Тело PATCH /api/staff/{tg_id}: точечное изменение полей."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    role: StaffRole | None = None
+    active: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("имя сотрудника не может быть пустым")
+        return cleaned
+
+
+class StaffOut(BaseModel):
+    """Сотрудник в ответах API."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    tg_id: int
+    name: str
+    role: str
+    active: bool
+    created_at: datetime
+
+
+class ApiTokenIn(BaseModel):
+    """Тело POST /api/tokens: роль, подпись и необязательная привязка к staff."""
+
+    role: StaffRole
+    label: str = Field(min_length=1, max_length=200)
+    staff_id: int | None = Field(default=None, gt=0)
+
+    @field_validator("label")
+    @classmethod
+    def _label(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("подпись токена не может быть пустой")
+        return cleaned
+
+
+class ApiTokenOut(BaseModel):
+    """Токен без секрета: hash и открытое значение наружу не отдаются."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    role: str
+    label: str
+    staff_id: int | None
+    created_at: datetime
+    revoked_at: datetime | None
+
+
+class ApiTokenCreated(ApiTokenOut):
+    """Ответ POST /api/tokens: единственный раз, когда виден открытый токен."""
+
+    token: str

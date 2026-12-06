@@ -143,9 +143,21 @@ make revision m="add events"   # новая пустая ревизия
 `game_participants` (роль, `team_result`, баллы `points_win`/`points_skill`/`penalty`
 с CHECK по диапазонам, `UNIQUE(game_id, registration_id)`).
 
+Акторы (`0006_actors`): `staff` (tg_id, имя, роль owner|staff, active),
+`api_tokens` (SHA-256 токена, привязка к staff NULL, роль, подпись, `revoked_at`)
+и `audit_log` (автор `actor_tg_id`, роль, действие, объект, `payload` JSONB).
+
 ## Внутренний API
 
-Все роуты требуют `X-Admin-Token` (кроме `/health`).
+Каждый роут требует токен (кроме `/health`):
+
+* `X-Admin-Token` — сервисный токен из `ADMIN_API_TOKEN` (им ходит публичный
+  бот), роль `service`, в аудите `actor_tg_id = NULL`;
+* `X-Api-Token` — токен человека из `api_tokens` (роль `owner` или `staff`).
+
+`X-Actor-Tg-Id` — только авторство для аудита: он не меняет роль и не повышает
+прав. Без токена — 401, неизвестный или отозванный токен — 401, нехватка прав —
+403 с текстом, в котором названы роль и нужное право.
 
 | Метод и путь | Что делает |
 | --- | --- |
@@ -162,6 +174,46 @@ make revision m="add events"   # новая пустая ревизия
 | `GET /api/outbox/pending?limit=20` | `pending` со сроком `available_at <= now()` |
 | `POST /api/outbox/{id}/done` | `{message_id?}`: статус `sent`, `message_id` пишется в publications |
 | `POST /api/outbox/{id}/fail` | `{error}`: статус `failed`, текст ошибки в `last_error` |
+
+### Акторы, роли и аудит (`0006_actors`)
+
+`staff` — сотрудник клуба (`tg_id`, `name`, `role` owner|staff, `active`),
+`api_tokens` — токены (`token_sha256` UNIQUE, `staff_id` FK NULL, `role`,
+`label`, `revoked_at`), `audit_log` — аудит мутаций (`at`, `actor_tg_id`,
+`role`, `action`, `object_type`, `object_id`, `payload` JSONB).
+
+| Право | `service` (бот) | `owner` | `staff` |
+| --- | --- | --- | --- |
+| события, записи, гости, партии, результаты, баллы, посты, роли | да | да | да |
+| `/api/targets`, управление `staff` и токенами | да (нужно боту и тестам) | да | 403 |
+| `/api/outbox/*` | да | да | 403 |
+
+Каждый мутирующий вызов пишет `audit_log` в той же транзакции; отказ в правах
+тоже пишется (`action='access.denied'`, `payload.min_role`) — включая случай
+«чужой `X-Actor-Tg-Id` при staff-токене»: права остаются staff, в аудите автор
+заголовка.
+
+| Метод и путь | Что делает |
+| --- | --- |
+| `GET /api/staff`, `POST /api/staff`, `PATCH /api/staff/{tg_id}` | список, create-or-update и точечная правка сотрудника (owner) |
+| `GET /api/tokens`, `POST /api/tokens`, `DELETE /api/tokens/{id}` | токены без секрета, выпуск (открытый токен — только в ответе 201) и отзыв (owner) |
+
+Токен выпускается утилитой (в контейнере `api`):
+
+```bash
+docker compose exec -T api python -m app.tokens create --role staff --label "Ира" --tg-id 123456789
+# токен печатается один раз; в БД только SHA-256
+docker compose exec -T api python -m app.tokens list
+docker compose exec -T api python -m app.tokens revoke --id 3
+```
+
+Клиент человека:
+
+```bash
+curl -sS -H "X-Api-Token: $MAFIA_API_TOKEN" http://127.0.0.1:8080/api/events
+curl -sS -H "X-Api-Token: $MAFIA_API_TOKEN" -H "X-Actor-Tg-Id: 123456789" \
+  -H "Content-Type: application/json" -d '{...}' http://127.0.0.1:8080/api/events
+```
 
 ### Учёт партий (`0005_accounting`)
 

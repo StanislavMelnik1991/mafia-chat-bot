@@ -40,6 +40,8 @@ PUBLICATION_KINDS = ("announce", "players")
 OUTBOX_STATUSES = ("pending", "sent", "failed")
 GAME_STATUSES = ("draft", "played")
 TEAM_RESULTS = ("win", "lose", "na")
+STAFF_ROLES = ("owner", "staff")
+AUDIT_ROLES = ("service", "owner", "staff")
 
 
 class Target(Base):
@@ -393,4 +395,89 @@ class GameParticipant(Base):
             "game_id", "registration_id", name="uq_game_participants_game_registration"
         ),
         Index("ix_game_participants_game_id", "game_id"),
+    )
+
+
+class Staff(Base):
+    """Сотрудник клуба: человек с tg_id, именем и ролью owner|staff."""
+
+    __tablename__ = "staff"
+
+    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    tokens: Mapped[list["ApiToken"]] = relationship(
+        back_populates="staff", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        CheckConstraint("role IN ('owner', 'staff')", name="ck_staff_role"),
+        CheckConstraint("length(btrim(name)) > 0", name="ck_staff_name"),
+    )
+
+
+class ApiToken(Base):
+    """Токен сотрудника: в БД только SHA-256, сам токен показывается один раз.
+
+    ``staff_id`` NULL — токен не привязан к человеку; права всё равно берутся
+    из ``role``. Отзыв — ``revoked_at``, строку не удаляем ради истории.
+    """
+
+    __tablename__ = "api_tokens"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    token_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    staff_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("staff.tg_id", ondelete="CASCADE")
+    )
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    label: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    staff: Mapped[Staff | None] = relationship(back_populates="tokens")
+
+    __table_args__ = (
+        CheckConstraint("role IN ('owner', 'staff')", name="ck_api_tokens_role"),
+        CheckConstraint("length(btrim(label)) > 0", name="ck_api_tokens_label"),
+        UniqueConstraint("token_sha256", name="uq_api_tokens_token_sha256"),
+        Index("ix_api_tokens_staff_id", "staff_id"),
+    )
+
+
+class AuditLog(Base):
+    """Аудит: кто (роль и tg_id) что сделал с каким объектом.
+
+    ``actor_tg_id`` — авторство из ``X-Actor-Tg-Id`` (или tg_id владельца
+    токена), у сервисного токена обычно NULL. Внешнего ключа на staff нет:
+    запись должна переживать удаление сотрудника.
+    """
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+    actor_tg_id: Mapped[int | None] = mapped_column(BigInteger)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    object_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    object_id: Mapped[str | None] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+
+    __table_args__ = (
+        Index("ix_audit_log_at", "at"),
+        Index("ix_audit_log_actor_tg_id", "actor_tg_id"),
     )

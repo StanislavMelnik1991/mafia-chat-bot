@@ -14,6 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import models, services
 from app.db import get_session
 from app.schemas import (
+    ApiTokenCreated,
+    ApiTokenIn,
+    ApiTokenOut,
     EventCreate,
     EventDetail,
     EventOut,
@@ -38,15 +41,31 @@ from app.schemas import (
     ScheduleEventOut,
     ScheduleOut,
     SchedulePublicationOut,
+    StaffIn,
+    StaffOut,
+    StaffPatch,
     TargetCreate,
     TargetOut,
     TargetPatch,
 )
-from app.security import require_admin
+from app.security import (
+    ROLE_OWNER,
+    ROLE_SERVICE,
+    ROLE_STAFF,
+    Actor,
+    audit,
+    current_actor,
+    require,
+)
+from app.tokens import ensure_staff, issue_token, revoke_token
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
-router = APIRouter(prefix="/api", dependencies=[Depends(require_admin)])
+StaffDep = Annotated[Actor, Depends(require(ROLE_STAFF))]
+OwnerDep = Annotated[Actor, Depends(require(ROLE_OWNER))]
+ServiceDep = Annotated[Actor, Depends(require(ROLE_SERVICE))]
+
+router = APIRouter(prefix="/api", dependencies=[Depends(current_actor)])
 
 
 def _as_http(exc: services.DomainError) -> HTTPException:
@@ -114,9 +133,23 @@ def _registration_out(
 
 
 @router.post("/events", response_model=EventOut, status_code=status.HTTP_201_CREATED)
-async def create_event(data: EventCreate, session: SessionDep) -> models.Event:
+async def create_event(
+    data: EventCreate, session: SessionDep, actor: StaffDep
+) -> models.Event:
     """Создать событие. Валидация: starts_at в будущем, capacity > 0."""
     event = await services.create_event(session, data)
+    await audit(
+        session,
+        actor,
+        action="create",
+        object_type="event",
+        object_id=event.id,
+        payload={
+            "title": event.title,
+            "kind": event.kind,
+            "starts_at": event.starts_at.isoformat(),
+        },
+    )
     await session.commit()
     return event
 
@@ -124,6 +157,7 @@ async def create_event(data: EventCreate, session: SessionDep) -> models.Event:
 @router.get("/events", response_model=ScheduleOut)
 async def list_events(
     session: SessionDep,
+    _actor: StaffDep,
     date_from: Annotated[datetime | None, Query(alias="from")] = None,
     date_to: Annotated[datetime | None, Query(alias="to")] = None,
     tg_id: Annotated[int | None, Query()] = None,
@@ -155,7 +189,7 @@ async def list_events(
 
 
 @router.get("/events/{event_id}", response_model=EventDetail)
-async def get_event(event_id: int, session: SessionDep) -> EventDetail:
+async def get_event(event_id: int, session: SessionDep, _actor: StaffDep) -> EventDetail:
     """Событие вместе со строками публикаций (какой пост куда уже создан)."""
     try:
         event = await services.get_event(session, event_id)
@@ -175,7 +209,7 @@ async def get_event(event_id: int, session: SessionDep) -> EventDetail:
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def publish_event(
-    event_id: int, data: PublishIn, session: SessionDep
+    event_id: int, data: PublishIn, session: SessionDep, actor: StaffDep
 ) -> PublishOut:
     """Очередь: анонс + список участников; событие переходит в published."""
     try:
@@ -186,6 +220,14 @@ async def publish_event(
     except services.DomainError as exc:
         await session.rollback()
         raise _as_http(exc) from exc
+    await audit(
+        session,
+        actor,
+        action="publish",
+        object_type="event",
+        object_id=event.id,
+        payload={"target_id": data.target_id, "kind": "players"},
+    )
     await session.commit()
     return PublishOut(
         event_id=event.id,
@@ -205,6 +247,7 @@ async def create_registration(
     event_id: int,
     data: RegistrationIn,
     session: SessionDep,
+    actor: StaffDep,
     response: Response,
 ) -> RegistrationOut:
     """Записать участника: registered / guest / anonymous.
@@ -222,6 +265,19 @@ async def create_registration(
         raise
     player = await session.get(models.Player, reg.player_id) if reg.player_id else None
     payload = _registration_out(reg, player)
+    await audit(
+        session,
+        actor,
+        action="register",
+        object_type="registration",
+        object_id=reg.id,
+        payload={
+            "event_id": reg.event_id,
+            "kind": payload.kind,
+            "created": created,
+            "status": reg.status,
+        },
+    )
     await session.commit()
     response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
     return payload
@@ -236,6 +292,7 @@ async def update_registration(
     registration_id: int,
     data: RegistrationPatchIn,
     session: SessionDep,
+    actor: StaffDep,
 ) -> RegistrationOut:
     """Уточнить стол и время прибытия: шаг «во сколько будете?» в боте."""
     try:
@@ -252,6 +309,18 @@ async def update_registration(
         raise _as_http(exc) from exc
     player = await session.get(models.Player, reg.player_id) if reg.player_id else None
     payload = _registration_out(reg, player)
+    await audit(
+        session,
+        actor,
+        action="update",
+        object_type="registration",
+        object_id=reg.id,
+        payload={
+            "event_id": reg.event_id,
+            "table_no": reg.table_no,
+            "arrival_time": reg.arrival_time,
+        },
+    )
     await session.commit()
     return payload
 
@@ -261,7 +330,7 @@ async def update_registration(
     response_model=RegistrationOut,
 )
 async def cancel_registration(
-    event_id: int, registration_id: int, session: SessionDep
+    event_id: int, registration_id: int, session: SessionDep, actor: StaffDep
 ) -> RegistrationOut:
     """Отмена регистрации: статус cancelled, строка остаётся в истории."""
     try:
@@ -272,12 +341,22 @@ async def cancel_registration(
         raise _as_http(exc) from exc
     player = await session.get(models.Player, reg.player_id) if reg.player_id else None
     payload = _registration_out(reg, player)
+    await audit(
+        session,
+        actor,
+        action="cancel",
+        object_type="registration",
+        object_id=reg.id,
+        payload={"event_id": reg.event_id, "status": reg.status},
+    )
     await session.commit()
     return payload
 
 
 @router.get("/events/{event_id}/participants", response_model=ParticipantsOut)
-async def list_participants(event_id: int, session: SessionDep) -> ParticipantsOut:
+async def list_participants(
+    event_id: int, session: SessionDep, _actor: StaffDep
+) -> ParticipantsOut:
     """Игроки по created_at, затем гости, затем анонимы; + total."""
     try:
         event = await services.get_event(session, event_id)
@@ -292,6 +371,7 @@ async def list_participants(event_id: int, session: SessionDep) -> ParticipantsO
 @router.get("/outbox/pending", response_model=list[OutboxOut])
 async def list_pending(
     session: SessionDep,
+    _actor: ServiceDep,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> list[models.Outbox]:
     """Строки к отправке: status=pending и available_at <= now()."""
@@ -300,7 +380,7 @@ async def list_pending(
 
 @router.post("/outbox/{outbox_id}/done", response_model=OutboxOut)
 async def outbox_done(
-    outbox_id: int, data: OutboxDoneIn, session: SessionDep
+    outbox_id: int, data: OutboxDoneIn, session: SessionDep, actor: ServiceDep
 ) -> models.Outbox:
     """Отметить строку отправленной (с необязательным message_id)."""
     try:
@@ -308,13 +388,21 @@ async def outbox_done(
     except services.DomainError as exc:
         await session.rollback()
         raise _as_http(exc) from exc
+    await audit(
+        session,
+        actor,
+        action="sent",
+        object_type="outbox",
+        object_id=row.id,
+        payload={"event_id": row.event_id, "kind": row.kind},
+    )
     await session.commit()
     return row
 
 
 @router.post("/outbox/{outbox_id}/fail", response_model=OutboxOut)
 async def outbox_fail(
-    outbox_id: int, data: OutboxFailIn, session: SessionDep
+    outbox_id: int, data: OutboxFailIn, session: SessionDep, actor: ServiceDep
 ) -> models.Outbox:
     """Отметить строку неуспешной и сохранить текст ошибки."""
     try:
@@ -322,12 +410,22 @@ async def outbox_fail(
     except services.DomainError as exc:
         await session.rollback()
         raise _as_http(exc) from exc
+    await audit(
+        session,
+        actor,
+        action="failed",
+        object_type="outbox",
+        object_id=row.id,
+        payload={"event_id": row.event_id, "kind": row.kind, "error": data.error[:200]},
+    )
     await session.commit()
     return row
 
 
 @router.post("/targets", response_model=TargetOut, status_code=status.HTTP_201_CREATED)
-async def create_target(data: TargetCreate, session: SessionDep) -> models.Target:
+async def create_target(
+    data: TargetCreate, session: SessionDep, actor: OwnerDep
+) -> models.Target:
     """Зарегистрировать цель публикации (нужна, чтобы publish знал chat_id)."""
     existing = await session.scalar(
         select(models.Target).where(models.Target.chat_id == data.chat_id)
@@ -343,13 +441,22 @@ async def create_target(data: TargetCreate, session: SessionDep) -> models.Targe
         linked_chat_id=data.linked_chat_id,
     )
     session.add(target)
+    await session.flush()
+    await audit(
+        session,
+        actor,
+        action="create",
+        object_type="target",
+        object_id=target.id,
+        payload={"chat_id": target.chat_id, "type": target.type, "title": target.title},
+    )
     await session.commit()
     return target
 
 
 @router.patch("/targets/{target_id}", response_model=TargetOut)
 async def update_target(
-    target_id: int, data: TargetPatch, session: SessionDep
+    target_id: int, data: TargetPatch, session: SessionDep, actor: OwnerDep
 ) -> models.Target:
     """Уточнить цель: username канала (для ссылок в расписании), название, активность.
 
@@ -359,18 +466,31 @@ async def update_target(
         target = await services.get_target(session, target_id)
     except services.DomainError as exc:
         raise _as_http(exc) from exc
+    changed: dict[str, Any] = {}
     if data.title is not None:
         target.title = data.title.strip()
+        changed["title"] = target.title
     if data.is_active is not None:
         target.is_active = data.is_active
+        changed["is_active"] = target.is_active
     if "username" in data.model_fields_set:
         target.username = data.username
+        changed["username"] = target.username
+    await session.flush()
+    await audit(
+        session,
+        actor,
+        action="update",
+        object_type="target",
+        object_id=target.id,
+        payload={"changed": changed},
+    )
     await session.commit()
     return target
 
 
 @router.get("/targets", response_model=list[TargetOut])
-async def list_targets(session: SessionDep) -> list[models.Target]:
+async def list_targets(session: SessionDep, _actor: OwnerDep) -> list[models.Target]:
     """Список целей публикации."""
     stmt = select(models.Target).order_by(models.Target.id)
     return list((await session.execute(stmt)).scalars().all())
@@ -382,19 +502,29 @@ async def list_targets(session: SessionDep) -> list[models.Target]:
 
 
 @router.post("/roles", response_model=RoleOut, status_code=status.HTTP_201_CREATED)
-async def create_role(data: RoleCreate, session: SessionDep) -> models.Role:
+async def create_role(
+    data: RoleCreate, session: SessionDep, actor: StaffDep
+) -> models.Role:
     """Завести роль клуба: slug можно не передавать — он выводится из title."""
     try:
         role = await services.create_role(session, title=data.title, slug=data.slug)
     except services.DomainError as exc:
         await session.rollback()
         raise _as_http(exc) from exc
+    await audit(
+        session,
+        actor,
+        action="create",
+        object_type="role",
+        object_id=role.id,
+        payload={"slug": role.slug, "title": role.title},
+    )
     await session.commit()
     return role
 
 
 @router.get("/roles", response_model=list[RoleOut])
-async def list_roles(session: SessionDep) -> list[models.Role]:
+async def list_roles(session: SessionDep, _actor: StaffDep) -> list[models.Role]:
     """Роли клуба: сид миграции и добавленные админом."""
     return await services.list_roles(session)
 
@@ -405,7 +535,7 @@ async def list_roles(session: SessionDep) -> list[models.Role]:
     status_code=status.HTTP_201_CREATED,
 )
 async def create_game(
-    event_id: int, data: GameCreate, session: SessionDep
+    event_id: int, data: GameCreate, session: SessionDep, actor: StaffDep
 ) -> dict[str, Any]:
     """Создать партию события; без ``seq`` — следующий номер по порядку."""
     try:
@@ -417,12 +547,22 @@ async def create_game(
         await session.rollback()
         raise _as_http(exc) from exc
     payload = await services.game_view(session, game)
+    await audit(
+        session,
+        actor,
+        action="create",
+        object_type="game",
+        object_id=game.id,
+        payload={"event_id": event.id, "seq": game.seq},
+    )
     await session.commit()
     return payload
 
 
 @router.get("/events/{event_id}/games", response_model=GamesOut)
-async def list_games(event_id: int, session: SessionDep) -> GamesOut:
+async def list_games(
+    event_id: int, session: SessionDep, _actor: StaffDep
+) -> GamesOut:
     """Партии события с участниками; ``scored`` — есть ли выставленные баллы."""
     try:
         await services.get_event(session, event_id)
@@ -434,7 +574,7 @@ async def list_games(event_id: int, session: SessionDep) -> GamesOut:
 
 @router.put("/games/{game_id}/results", response_model=GameOut)
 async def replace_results(
-    game_id: int, data: list[GameResultIn], session: SessionDep
+    game_id: int, data: list[GameResultIn], session: SessionDep, actor: StaffDep
 ) -> dict[str, Any]:
     """Идемпотентно заменить результаты партии одним набором."""
     try:
@@ -443,6 +583,14 @@ async def replace_results(
     except services.DomainError as exc:
         await session.rollback()
         raise _as_http(exc) from exc
+    await audit(
+        session,
+        actor,
+        action="replace",
+        object_type="game_results",
+        object_id=game.id,
+        payload={"event_id": game.event_id, "participants": len(data)},
+    )
     await session.commit()
     return payload
 
@@ -456,6 +604,7 @@ async def replace_results(
 async def player_stats(
     tg_id: int,
     session: SessionDep,
+    _actor: StaffDep,
     date_from: Annotated[datetime | None, Query(alias="from")] = None,
     date_to: Annotated[datetime | None, Query(alias="to")] = None,
 ) -> PlayerStatsOut:
@@ -477,3 +626,133 @@ async def player_stats(
     except services.DomainError as exc:
         raise _as_http(exc) from exc
     return PlayerStatsOut(**payload)
+
+
+# --------------------------------------------------------------------------- #
+# Сотрудники и токены: управление только owner
+# --------------------------------------------------------------------------- #
+
+
+@router.get("/staff", response_model=list[StaffOut])
+async def list_staff(session: SessionDep, _actor: OwnerDep) -> list[models.Staff]:
+    """Сотрудники клуба: tg_id, имя, роль и активность."""
+    stmt = select(models.Staff).order_by(models.Staff.created_at, models.Staff.tg_id)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+@router.post("/staff", response_model=StaffOut)
+async def save_staff(
+    data: StaffIn, session: SessionDep, actor: OwnerDep, response: Response
+) -> models.Staff:
+    """Создать или обновить сотрудника по tg_id: 201 при создании, 200 при правке."""
+    existing = await session.get(models.Staff, data.tg_id)
+    staff = await ensure_staff(
+        session, tg_id=data.tg_id, name=data.name, role=data.role
+    )
+    staff.active = data.active
+    await session.flush()
+    await audit(
+        session,
+        actor,
+        action="create" if existing is None else "update",
+        object_type="staff",
+        object_id=staff.tg_id,
+        payload={"name": staff.name, "role": staff.role, "active": staff.active},
+    )
+    await session.commit()
+    response.status_code = (
+        status.HTTP_201_CREATED if existing is None else status.HTTP_200_OK
+    )
+    return staff
+
+
+@router.patch("/staff/{tg_id}", response_model=StaffOut)
+async def patch_staff(
+    tg_id: int, data: StaffPatch, session: SessionDep, actor: OwnerDep
+) -> models.Staff:
+    """Точечно изменить имя, роль или активность сотрудника."""
+    staff = await session.get(models.Staff, tg_id)
+    if staff is None:
+        raise HTTPException(status_code=404, detail=f"сотрудник {tg_id} не найден")
+    changed: dict[str, Any] = {}
+    if data.name is not None:
+        staff.name = data.name
+        changed["name"] = staff.name
+    if data.role is not None:
+        staff.role = data.role
+        changed["role"] = staff.role
+    if data.active is not None:
+        staff.active = data.active
+        changed["active"] = staff.active
+    await session.flush()
+    await audit(
+        session,
+        actor,
+        action="update",
+        object_type="staff",
+        object_id=staff.tg_id,
+        payload={"changed": changed},
+    )
+    await session.commit()
+    return staff
+
+
+@router.get("/tokens", response_model=list[ApiTokenOut])
+async def list_tokens(session: SessionDep, _actor: OwnerDep) -> list[models.ApiToken]:
+    """Токены без секрета: только id, роль, подпись, привязка и отзыв."""
+    stmt = select(models.ApiToken).order_by(models.ApiToken.id)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+@router.post("/tokens", response_model=ApiTokenCreated, status_code=status.HTTP_201_CREATED)
+async def create_token(
+    data: ApiTokenIn, session: SessionDep, actor: OwnerDep
+) -> ApiTokenCreated:
+    """Выпустить токен сотруднику: открытое значение видно только в этом ответе."""
+    if data.staff_id is not None:
+        staff = await session.get(models.Staff, data.staff_id)
+        if staff is None:
+            raise HTTPException(
+                status_code=404, detail=f"сотрудник {data.staff_id} не найден"
+            )
+        if staff.role != data.role:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"роль токена «{data.role}» не совпадает с ролью "
+                    f"сотрудника «{staff.role}»"
+                ),
+            )
+    row, raw = await issue_token(
+        session, role=data.role, label=data.label, staff_id=data.staff_id
+    )
+    await audit(
+        session,
+        actor,
+        action="create",
+        object_type="api_token",
+        object_id=row.id,
+        payload={"role": row.role, "label": row.label, "staff_id": row.staff_id},
+    )
+    await session.commit()
+    return ApiTokenCreated(**ApiTokenOut.model_validate(row).model_dump(), token=raw)
+
+
+@router.delete("/tokens/{token_id}", response_model=ApiTokenOut)
+async def delete_token(
+    token_id: int, session: SessionDep, actor: OwnerDep
+) -> models.ApiToken:
+    """Отозвать токен: revoked_at ставится, строка остаётся в истории."""
+    row = await revoke_token(session, token_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"токен {token_id} не найден")
+    await audit(
+        session,
+        actor,
+        action="revoke",
+        object_type="api_token",
+        object_id=row.id,
+        payload={"role": row.role, "label": row.label, "staff_id": row.staff_id},
+    )
+    await session.commit()
+    return row
