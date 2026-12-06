@@ -1,0 +1,21 @@
+# Секреты: реальные значения живут только в .env (в репозиторий не попадает)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Тесты / линтеры
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Разное
+.DS_Store
+*.log

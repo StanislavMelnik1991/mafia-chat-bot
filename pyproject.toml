@@ -1,0 +1,17 @@
+[project]
+name = "mafia-chat-bot"
+version = "0.1.0"
+description = "Каркас сервиса mafia-chat-bot: FastAPI + Postgres + Alembic"
+requires-python = ">=3.13"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+exclude = [".venv", "migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "C4"]

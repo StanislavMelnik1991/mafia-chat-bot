@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: mafia
+          POSTGRES_PASSWORD: mafia
+          POSTGRES_DB: mafia
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mafia -d mafia"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql+asyncpg://mafia:mafia@127.0.0.1:5432/mafia
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check .
+      - name: Migrations
+        run: alembic upgrade head
+      - name: Tests
+        run: pytest -q
+      - name: Compose config
+        run: docker compose config -q
