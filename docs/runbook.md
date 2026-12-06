@@ -319,11 +319,13 @@ docker compose exec -T api ruff check .
 
 | Инструмент | Что делает | API |
 |---|---|---|
-| `publish_post` | пост свободным текстом в канал | `POST /api/posts` |
+| `publish_post` | пост свободным текстом в канал; `cover_path` — с обложкой | `POST /api/media` (если фото) + `POST /api/posts` |
 | `edit_post` | заменить текст поста | `PUT /api/posts/{id}` |
 | `delete_post` | снять пост и удалить сообщение | `DELETE /api/posts/{id}` |
 | `list_posts` | посты за окно времени | `GET /api/posts` |
-| `create_event` | создать игровой день/турнир | `POST /api/events` |
+| `upload_media` | загрузить фото (JPEG/PNG/WebP ≤10 МиБ) → `media_id` | `POST /api/media` |
+| `create_event` | создать игровой день/турнир; `cover_path` — с обложкой | `POST /api/media` (если фото) + `POST /api/events` |
+| `set_event_cover` | поставить обложку черновику события одной операцией | `POST /api/events/{id}/cover` |
 | `add_registration` | записать участника | `POST /api/events/{id}/registrations` |
 | `enter_results` | создать партию и внести результаты | `POST /api/events/{id}/games` + `PUT /api/games/{id}/results` |
 | `whoami` | tg_id, имя и роль из `staff` | `GET /api/staff` |
@@ -333,12 +335,30 @@ docker compose exec -T api ruff check .
 Параметра `author`/`author_tg_id` в схемах нет вообще — промптом автора не подменить.
 Тело `POST /api/posts` идёт без автора: API берёт его из заголовка.
 
+Обложки (`upload_media`, `set_event_cover`, `cover_path` у `publish_post` и
+`create_event`):
+
+* `file_path`/`cover_path` — **локальный путь к файлу фото, которое агент получил в
+  сообщении** (`«путь к файлу фото, которое ты получил в сообщении»` в описании схемы).
+  Агент берёт путь из вложения сессии Hermes; URL не принимается — файл читается с
+  диска контейнера и уходит multipart-полем `file`. Несуществующий путь — текст
+  «Не выполнено: некорректные параметры — … файл не найден …», запроса в API нет.
+* `upload_media(file_path)` → `media_id: N, url: /api/media/N`. Ответ — ровно две
+  величины: `media_id` для `cover_media_id` и ссылка на файл. Повторная загрузка тех
+  же байтов возвращает тот же `media_id` (дедуп по `sha256`).
+* `create_event(..., cover_path)` и `publish_post(..., cover_path)` сначала вызывают
+  `POST /api/media`, затем основной POST с `cover_media_id` — в API уходит два запроса.
+* `set_event_cover(event_id, file_path)` — одна операция `POST /api/events/{id}/cover`
+  (загрузка + привязка). Только для `draft`: у опубликованного события API отвечает
+  409 «обложку опубликованного события не меняем», инструмент возвращает это текстом
+  (`Не выполнено: Ошибка API 409 …`) без исключения и без трейсбека в логе gateway.
+
 ### 17.2. Окружение контейнера (`/opt/hermes-tg/data/.env`, mode 600, uid 10000)
 
 ```
 MAFIA_API_TOKEN=<токен плагина>      # X-Api-Token; секрет, в git и логи не попадает
 MAFIA_API_URL=http://api:8080        # сеть mafia_default
-MAFIA_DEFAULT_TARGET_ID=22           # цель публикации по умолчанию (@drani4ak_test_chennel)
+MAFIA_DEFAULT_TARGET_ID=110          # id цели из /api/targets (@drani4ak_test_chennel)
 ```
 
 Токен плагина — **роль owner**: `whoami` читает справочник сотрудников, а `GET /api/staff`
@@ -393,21 +413,43 @@ docker exec hermes-tg hermes tools list --platform telegram
 
 # живые вызовы в процессе, который видит сессию Hermes
 docker cp /opt/mafia/plugins/mafia_hermes/harness.py hermes-tg:/tmp/harness_mafia_plugin.py
-docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg \
-  /opt/hermes/.venv/bin/python /tmp/harness_mafia_plugin.py publish
+H="docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg /opt/hermes/.venv/bin/python"
+$H /tmp/harness_mafia_plugin.py publish
 # post_id: N, автор в ответе — tg 111
-docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg \
-  /opt/hermes/.venv/bin/python /tmp/harness_mafia_plugin.py whoami
-docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg \
-  /opt/hermes/.venv/bin/python /tmp/harness_mafia_plugin.py delete N
-docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg \
-  /opt/hermes/.venv/bin/python /tmp/harness_mafia_plugin.py tools
+$H /tmp/harness_mafia_plugin.py whoami
+
+# обложки: файл сначала кладём в контейнер, затем путь передаём инструменту
+docker cp /tmp/cover.png hermes-tg:/tmp/cover.png
+docker exec -u 10000:10000 hermes-tg chown 10000:10000 /tmp/cover.png
+$H /tmp/harness_mafia_plugin.py upload /tmp/cover.png
+# upload_media: media_id: 29, url: /api/media/29
+$H /tmp/harness_mafia_plugin.py create_event "Игровой день" 2026-12-12T18:30:00+03:00 /tmp/cover.png
+# create_event: Событие #308 создано: «Игровой день», …, обложка media_id 29
+$H /tmp/harness_mafia_plugin.py publish "Пост с обложкой" /tmp/cover.png
+# publish_post: Пост #52 опубликован (…, обложка media_id 29)
+$H /tmp/harness_mafia_plugin.py set_cover 308 /tmp/cover.png
+# у draft — «Обложка события #308 обновлена: media_id …»;
+# у опубликованного — «Не выполнено: Ошибка API 409 … обложку опубликованного события не меняем»
+$H /tmp/harness_mafia_plugin.py delete N
+$H /tmp/harness_mafia_plugin.py tools
 
 # пост в базе: автор — из сессии
 docker compose exec -T db psql -U mafia -d mafia -c \
   "select id, author_tg_id, status, publication_id from content_posts order by id desc limit 3;"
 docker compose exec -T db psql -U mafia -d mafia -c \
   "select action, actor_tg_id, object_type, object_id from audit_log order by id desc limit 5;"
+
+# обложки: файл, привязка к событию/посту и номер фото-сообщения в канале
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, content_type, size_bytes, path from media order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, status, cover_media_id from events order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, cover_media_id, publication_id from content_posts order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, kind, message_id, photo_message_id from publications order by id desc limit 5;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select count(*) as failed from outbox where status='failed';"
 ```
 
 Юнит-тесты плагина (без Hermes, с заменителем `gateway.session_context`):
@@ -428,4 +470,12 @@ docker compose exec -T api pytest -q tests/test_plugin_mafia_hermes.py
   `GET /api/staff`); тексты ошибок не содержат токена.
 * `Не выполнено: не задан target_id…` — не передан `target_id` и пуст
   `MAFIA_DEFAULT_TARGET_ID`.
+* `Не выполнено: Ошибка API 409 … обложку опубликованного события не меняем` — попытка
+  поставить обложку событию не в `draft` (анонс уже в канале). Это нормальный ответ,
+  не сбой: обложку меняют до публикации, через `set_event_cover` у черновика.
+* `Не выполнено: некорректные параметры — cover_path: файл не найден …` — агент передал
+  путь, которого нет в контейнере (URL вместо локального пути или файл вложения ещё не
+  скачан). Нужен локальный путь из вложения сессии Hermes.
+* `Не выполнено: Ошибка API 415 …` / `413 …` — не JPEG/PNG/WebP (формат по магическим
+  байтам, не по расширению) или файл больше 10 МиБ.
 

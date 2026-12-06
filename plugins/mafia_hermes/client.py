@@ -104,9 +104,14 @@ def request(
     *,
     params: dict[str, Any] | None = None,
     body: dict[str, Any] | list[Any] | None = None,
+    files: dict[str, tuple[str, bytes, str]] | None = None,
     require_actor: bool = True,
 ) -> Any:
     """Вызов API мафии от имени автора из сессии.
+
+    ``files`` — multipart-загрузка (``{поле: (имя файла, байты, content-type)}``):
+    так уходят ``POST /api/media`` и ``POST /api/events/{id}/cover``. Вместе с
+    ``body`` файлы не передаются.
 
     ``require_actor=True`` (пишущие инструменты) без tg_id в сессии не делает
     запрос вовсе: иначе API пришлось бы угадывать автора.
@@ -133,9 +138,15 @@ def request(
             transport=_TRANSPORT,
             trust_env=False,
         ) as client:
-            response = client.request(
-                method, path, params=clean_params or None, json=body, headers=headers
-            )
+            if files is not None:
+                # Content-Type с boundary выставляет httpx: вручную его не задаём.
+                response = client.request(
+                    method, path, params=clean_params or None, files=files, headers=headers
+                )
+            else:
+                response = client.request(
+                    method, path, params=clean_params or None, json=body, headers=headers
+                )
     except httpx.HTTPError as exc:
         raise MafiaApiError(
             f"сервис мафии недоступен по адресу {base_url()} ({type(exc).__name__})"

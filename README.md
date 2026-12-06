@@ -324,7 +324,7 @@ curl -sS -H "X-Admin-Token: $TOKEN" \
 
 | Метод | Что делает |
 | --- | --- |
-| `POST /api/posts` | `{target_id, text, event_id?, author_tg_id}` → строка `content_posts` + публикация + `outbox(kind='content')`; 201 |
+| `POST /api/posts` | `{target_id, text, event_id?, author_tg_id?, cover_media_id?}` → строка `content_posts` + публикация + `outbox(kind='content')`; 201 |
 | `PUT /api/posts/{id}` | `{text}` → правка сообщения через `outbox` с окном склейки 0.3 с; повторные PUT до отправки схлопываются в одну строку |
 | `DELETE /api/posts/{id}` | `status='deleted'` + `outbox(kind='content_delete')`; идемпотентно — повторный DELETE отдаёт 200 и второй строки не создаёт |
 | `GET /api/posts?from&to&author_tg_id` | список с `author {tg_id, name}` и `link` вида `https://t.me/<username>/<message_id>` |
@@ -360,7 +360,7 @@ UNIQUE, `path` TEXT, `content_type` TEXT, `size_bytes`, `created_at`). Путь 
 
 | Метод | Что делает |
 | --- | --- |
-| `POST /api/media` | multipart `file`; формат по магическим байтам (JPEG/PNG/WebP, иначе 415), размер `(0, MEDIA_MAX_BYTES]` (иначе 413); ответ `MediaOut {id, sha256, content_type, size_bytes, url}` |
+| `POST /api/media` | multipart `file`; формат по магическим байтам (JPEG/PNG/WebP, иначе 415), размер `(0, MEDIA_MAX_BYTES]` — по умолчанию 10485760 байт (10 МиБ), иначе 413; ответ `MediaOut {id, sha256, content_type, size_bytes, url}` |
 | `GET /api/media/{id}` | байты с `content_type` из строки и `Cache-Control: public, max-age=31536000, immutable`; 404 — нет строки или файла |
 | `POST /api/events/{id}/cover` | загрузить файл и поставить обложку события (только `draft`; иначе 409) |
 | `DELETE /api/events/{id}/cover` | снять обложку (только `draft`; иначе 409), идемпотентно |
@@ -384,12 +384,23 @@ UNIQUE, `path` TEXT, `content_type` TEXT, `size_bytes`, `created_at`). Путь 
 "photo": {"media_id": 29, "path": "2026/12/a4bc….png"}
 ```
 
-Ключ `text` не меняется. Бот читает файл как `Path(MEDIA_ROOT, path)` и сам решает,
-уместить текст в подпись (1024 символа) или отправить фото отдельно, а текст —
-следующим сообщением. Номер фото-сообщения бот возвращает в
-`POST /api/outbox/{id}/done` полем `photo_message_id`: оно пишется в
-`publications.photo_message_id` и в payload рядом с `message_id`; при снятии
-контент-поста номер едет в payload `content_delete`, чтобы бот удалил оба сообщения.
+Ключ `text` не меняется. Бот читает файл как `Path(MEDIA_ROOT, path)` и выбирает
+режим по длине текста:
+
+* текст умещается в подпись Telegram (≤1024 единицы UTF-16, эмодзи считаются
+  двойными) — бот отправляет **фото с подписью**, кнопка «Записаться» (для анонса)
+  висит на фото;
+* текст длиннее — бот отправляет **два сообщения**: фото без подписи, следом текст
+  с кнопкой; правки текста идут в текстовое сообщение, фото не трогается;
+* если текст вырос и больше не влезает в подпись, бот переходит из режима подписи в
+  раздельный: новое фото без подписи и кнопки + новое текстовое сообщение с кнопкой,
+  старое сообщение удаляется; при снятии контент-поста удаляются оба сообщения.
+
+Номер фото-сообщения бот возвращает в `POST /api/outbox/{id}/done` полем
+`photo_message_id`: оно пишется в `publications.photo_message_id` и в payload рядом
+с `message_id`; при снятии контент-поста номер едет в payload `content_delete`,
+чтобы бот удалил оба сообщения. Если файла обложки нет на диске, строка outbox
+становится `failed` с текстом ошибки, а поллер продолжает работу.
 
 **Обложку контент-поста правкой не меняем.** `POST /api/posts` принимает
 `cover_media_id`, а `PUT /api/posts/{id}` — только текст: если в теле есть

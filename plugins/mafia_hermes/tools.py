@@ -10,9 +10,24 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .client import MafiaApiError, default_target_id, request
+
+# Multipart-загрузка обложек: имя поля и типы по расширению. API всё равно
+# определяет формат по магическим байтам (JPEG/PNG/WebP) и отвечает 415 на чужое.
+MEDIA_FIELD = "file"
+MEDIA_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+COVER_PATH_DESCRIPTION = (
+    "путь к файлу фото, которое ты получил в сообщении: локальный путь вложения "
+    "сессии Hermes; URL не принимается"
+)
 
 
 def _schema(
@@ -60,6 +75,59 @@ def _text_arg(args: dict[str, Any], key: str = "text") -> str:
     return raw
 
 
+def _media_file(args: dict[str, Any], key: str) -> tuple[Path, bytes]:
+    """Локальный файл фото из аргумента: путь и байты.
+
+    Путь приходит из вложения сессии Hermes; URL и несуществующие файлы
+    отклоняются текстом, до запроса в API.
+    """
+    raw = args.get(key)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"не задан {key}")
+    path = Path(raw.strip()).expanduser()
+    if not path.is_file():
+        raise ValueError(f"{key}: файл не найден — {raw}")
+    data = path.read_bytes()
+    if not data:
+        raise ValueError(f"{key}: файл пуст — {raw}")
+    return path, data
+
+
+def _media_form(path: Path, data: bytes) -> dict[str, tuple[str, bytes, str]]:
+    """Multipart-форма с полем ``file``: имя и тип по расширению."""
+    content_type = MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    return {MEDIA_FIELD: (path.name or "cover", data, content_type)}
+
+
+def _upload_media(path: Path, data: bytes) -> dict[str, Any]:
+    """POST /api/media: файл уходит multipart-полем ``file``, ответ — MediaOut."""
+    return request("POST", "/api/media", files=_media_form(path, data))
+
+
+UPLOAD_MEDIA_SCHEMA = _schema(
+    "upload_media",
+    "Загрузить фото в медиа-хранилище клуба (JPEG, PNG или WebP до 10 МиБ). Файл уходит "
+    "multipart-полем file, ответ — «media_id: N, url: /api/media/N». Тот же файл повторно "
+    "не загружается: API возвращает существующий media_id. Отдельный вызов нужен, чтобы "
+    "получить media_id заранее; create_event и publish_post с cover_path загружают фото "
+    "сами.",
+    {"file_path": _str(COVER_PATH_DESCRIPTION)},
+    required=("file_path",),
+)
+
+SET_EVENT_COVER_SCHEMA = _schema(
+    "set_event_cover",
+    "Поставить обложку уже созданному событию одной операцией (загрузка + привязка). "
+    "Только для черновика (draft): у опубликованного события API отвечает 409 «обложку "
+    "опубликованного события не меняем», инструмент вернёт это текстом, без исключения.",
+    {
+        "event_id": _int("Номер события."),
+        "file_path": _str(COVER_PATH_DESCRIPTION),
+    },
+    required=("event_id", "file_path"),
+)
+
+
 def guarded(handler: Callable[[dict[str, Any]], str]) -> Callable[..., str]:
     """Текст ошибки вместо исключения: агент видит причину, плагин живёт дальше."""
 
@@ -81,8 +149,10 @@ PUBLISH_POST_SCHEMA = _schema(
     "publish_post",
     "Опубликовать пост свободным текстом в канал клуба. Текст уходит как есть, без "
     "разметки и рендера. Автор поста — отправитель сообщения (tg_id из сессии Hermes): "
-    "указать другого автора нельзя, параметра author нет. Публикация идёт через очередь "
-    "outbox, ответ содержит номер поста, message_id и ссылку на сообщение.",
+    "указать другого автора нельзя, параметра author нет. Если передан cover_path, фото "
+    "сначала загружается (POST /api/media) и пост публикуется с обложкой: короткий текст "
+    "уходит подписью к фото, длинный — отдельным сообщением после фото. Публикация идёт "
+    "через очередь outbox, ответ содержит номер поста, message_id и ссылку на сообщение.",
     {
         "text": _str("Текст поста (до 4000 символов)."),
         "target_id": _int(
@@ -90,6 +160,7 @@ PUBLISH_POST_SCHEMA = _schema(
             "MAFIA_DEFAULT_TARGET_ID контейнера."
         ),
         "event_id": _int("Необязательная привязка поста к событию."),
+        "cover_path": _str(COVER_PATH_DESCRIPTION),
     },
     required=("text",),
 )
@@ -158,6 +229,7 @@ CREATE_EVENT_SCHEMA = _schema(
         },
         "cta_text": _str("Призыв в конце анонса."),
         "notes": _str("Заметки для сотрудников."),
+        "cover_path": _str(COVER_PATH_DESCRIPTION),
     },
     required=("title", "starts_at"),
 )
@@ -253,11 +325,18 @@ def publish_post(args: dict[str, Any]) -> str:
     event_id = _int_arg(args, "event_id", required=False)
     if event_id is not None:
         body["event_id"] = event_id
+    cover_note = ""
+    if args.get("cover_path") not in (None, ""):
+        path, data = _media_file(args, "cover_path")
+        media = _upload_media(path, data)
+        body["cover_media_id"] = media["id"]
+        cover_note = f", обложка media_id {media['id']}"
     post = request("POST", "/api/posts", body=body)
     link = (post or {}).get("link") or "ссылка появится после отправки"
     return (
         f"Пост #{post['id']} опубликован (цель {post['target_id']}, "
-        f"автор tg {post['author_tg_id']}, сообщение {post.get('message_id')}): {link}"
+        f"автор tg {post['author_tg_id']}, сообщение {post.get('message_id')}"
+        f"{cover_note}): {link}"
     )
 
 
@@ -293,8 +372,16 @@ def list_posts(args: dict[str, Any]) -> str:
 
 
 @guarded
+def upload_media(args: dict[str, Any]) -> str:
+    """POST /api/media: файл уходит multipart-полем file."""
+    path, data = _media_file(args, "file_path")
+    media = _upload_media(path, data)
+    return f"media_id: {media['id']}, url: {media['url']}"
+
+
+@guarded
 def create_event(args: dict[str, Any]) -> str:
-    """POST /api/events: событие в статусе draft."""
+    """POST /api/events: событие в статусе draft, обложка — если задан cover_path."""
     body: dict[str, Any] = {
         "title": args.get("title"),
         "starts_at": args.get("starts_at"),
@@ -314,10 +401,31 @@ def create_event(args: dict[str, Any]) -> str:
         value = args.get(key)
         if value not in (None, "", []):
             body[key] = value
+    cover_note = ""
+    if args.get("cover_path") not in (None, ""):
+        path, data = _media_file(args, "cover_path")
+        media = _upload_media(path, data)
+        body["cover_media_id"] = media["id"]
+        cover_note = f", обложка media_id {media['id']}"
     event = request("POST", "/api/events", body=body)
     return (
         f"Событие #{event['id']} создано: «{event['title']}», начало {event['starts_at']}, "
-        f"статус {event['status']} (анонс публикуется отдельно)"
+        f"статус {event['status']} (анонс публикуется отдельно){cover_note}"
+    )
+
+
+@guarded
+def set_event_cover(args: dict[str, Any]) -> str:
+    """POST /api/events/{id}/cover: загрузка файла и привязка обложки одной операцией."""
+    event_id = _int_arg(args, "event_id")
+    path, data = _media_file(args, "file_path")
+    event = request(
+        "POST", f"/api/events/{event_id}/cover", files=_media_form(path, data)
+    )
+    cover = (event or {}).get("cover") or {}
+    return (
+        f"Обложка события #{event_id} обновлена: media_id {cover.get('id')}, "
+        f"url {cover.get('url')}"
     )
 
 
@@ -410,7 +518,9 @@ TOOLS: tuple[tuple[str, dict[str, Any], Callable[..., str], str], ...] = (
     ("edit_post", EDIT_POST_SCHEMA, edit_post, "✏️"),
     ("delete_post", DELETE_POST_SCHEMA, delete_post, "🗑️"),
     ("list_posts", LIST_POSTS_SCHEMA, list_posts, "📄"),
+    ("upload_media", UPLOAD_MEDIA_SCHEMA, upload_media, "🖼️"),
     ("create_event", CREATE_EVENT_SCHEMA, create_event, "📅"),
+    ("set_event_cover", SET_EVENT_COVER_SCHEMA, set_event_cover, "🎨"),
     ("add_registration", ADD_REGISTRATION_SCHEMA, add_registration, "🙋"),
     ("enter_results", ENTER_RESULTS_SCHEMA, enter_results, "🏁"),
     ("whoami", WHOAMI_SCHEMA, whoami, "👤"),

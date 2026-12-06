@@ -354,8 +354,9 @@ curl -sS -w '\n%{http_code}\n' -H "X-Api-Token: <отозванный токен
 
 ## 4. Пост: публикация, правка, снятие
 
-Инструменты плагина: `publish_post`, `edit_post`, `delete_post`, `list_posts`.
-Автор берётся из сессии Hermes (`X-Actor-Tg-Id`), параметра `author` нет.
+Инструменты плагина: `publish_post`, `edit_post`, `delete_post`, `list_posts`, а для
+обложек — `upload_media` (см. §4.5). Автор берётся из сессии Hermes
+(`X-Actor-Tg-Id`), параметра `author` нет.
 
 ### 4.1. Команды агента
 
@@ -517,6 +518,68 @@ SQL проверен в транзакции с `ROLLBACK` (строка пер�
 Правка руками удалённого в канале сообщения пост не воскрешает: бот получает
 `message to edit not found` / `message can't be edited` и закрывает строку как
 успех (в логе `outbox: content сообщение … не отредактировать (удалено в канале)`).
+
+### 4.5. Обложка: приложить фото к событию и посту
+
+Фото сотрудник присылает боту вложением; агент берёт путь вложения из сессии Hermes
+и передаёт его инструменту. **URL не принимается** — файл читается с диска
+контейнера (поэтому путь должен существовать внутри `hermes-tg`).
+
+| Что сказать боту (фото вложением) | Инструмент | Ответ агента (реальный вывод) |
+| --- | --- | --- |
+| «Загрузи это фото» | `upload_media` | `media_id: 29, url: /api/media/29` |
+| «Создай событие 12.12 в 18:30 с этой обложкой» | `create_event` (`cover_path`) | `Событие #308 создано: «Игровой день», начало …, статус draft (анонс публикуется отдельно), обложка media_id 29` |
+| «Поставь эту обложку событию 308» | `set_event_cover` | `Обложка события #308 обновлена: media_id 29, url /api/media/29` |
+| «Опубликуй пост с этим фото: …» | `publish_post` (`cover_path`) | `Пост #52 опубликован (цель <target_id>, автор tg <tg_id>, сообщение None, обложка media_id 29): ссылка появится после отправки` |
+
+Правила обложек:
+
+* форматы JPEG/PNG/WebP (по магическим байтам, не по расширению), размер до 10 МиБ;
+  чужой формат — 415, больше лимита — 413; повторная загрузка тех же байтов даёт тот
+  же `media_id` (дедуп по `sha256`);
+* обложку события меняют только у черновика (`draft`). У опубликованного события
+  `set_event_cover` возвращает агенту текст `Не выполнено: Ошибка API 409 …
+  обложку опубликованного события не меняем` — это нормальный отказ, не сбой;
+* у контент-поста обложка задаётся только при создании: `POST /api/posts` с
+  `cover_media_id`; `PUT /api/posts/{id}` с `cover_media_id` (даже `null`) — 422;
+* текст до 1024 единиц UTF-16 уходит подписью к фото (у анонса кнопка «Записаться» —
+  на фото); длиннее — фото отдельным сообщением, затем текст с кнопкой.
+
+Те же операции без бота (owner- или staff-токен; `<id>` — из `MAFIA_DEFAULT_TARGET_ID`):
+
+```bash
+# 1. загрузить файл и получить media_id
+curl -sS -X POST http://127.0.0.1:8080/api/media \
+  -H "X-Api-Token: ***" -H "X-Actor-Tg-Id: <tg_id>" -F "file=@/tmp/cover.png"
+# 201 {"id":29,"sha256":"a4bc…","content_type":"image/png","size_bytes":70,"url":"/api/media/29"}
+
+# 2. пост с обложкой (cover_media_id — из шага 1)
+curl -sS -X POST http://127.0.0.1:8080/api/posts \
+  -H "X-Api-Token: ***" -H "X-Actor-Tg-Id: <tg_id>" -H 'Content-Type: application/json' \
+  -d '{"target_id":<id>,"text":"Пост с обложкой","cover_media_id":29}'
+
+# 3. событие с обложкой или обложка существующему черновику
+curl -sS -X POST http://127.0.0.1:8080/api/events \
+  -H "X-Api-Token: ***" -H "X-Actor-Tg-Id: <tg_id>" -H 'Content-Type: application/json' \
+  -d '{"title":"Игровой день","kind":"game_day","format":"semisport","starts_at":"2026-12-12T18:30:00+03:00","cover_media_id":29}'
+curl -sS -X POST http://127.0.0.1:8080/api/events/308/cover \
+  -H "X-Api-Token: ***" -H "X-Actor-Tg-Id: <tg_id>" -F "file=@/tmp/cover.png"
+```
+
+Проверки: `EventOut.cover` в ответе `GET /api/events/{id}` не пустой; в БД заполнены
+`events.cover_media_id`, `content_posts.cover_media_id`, `publications.photo_message_id`
+(номер фото-сообщения в канале), `outbox` без `failed`, файл лежит по `media.path`:
+
+```bash
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, content_type, size_bytes from media order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, cover_media_id, publication_id from content_posts order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, kind, message_id, photo_message_id from publications order by id desc limit 5;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select count(*) as failed from outbox where status='failed';"
+```
 
 ## 5. Права
 

@@ -5,11 +5,14 @@
 (``discover_plugins``), биндит сессию тестового сотрудника и вызывает инструменты
 через ``registry.dispatch`` — то есть тем же путём, что и агент.
 
-    python harness.py publish "текст поста"   # создать пост от tg 111 «Ира»
-    python harness.py edit 131 "новый текст"  # заменить текст
-    python harness.py delete 131              # снять пост
-    python harness.py whoami                  # имя/роль из staff
-    python harness.py tools                   # что видит агент в telegram
+    python harness.py publish "текст поста" [фото.png]  # пост, с обложкой если путь задан
+    python harness.py edit 131 "новый текст"            # заменить текст
+    python harness.py delete 131                        # снять пост
+    python harness.py upload /tmp/cover.png             # media_id из POST /api/media
+    python harness.py create_event "Название" 2026-12-12T18:30:00+03:00 [/tmp/cover.png]
+    python harness.py set_cover 12 /tmp/cover.png       # обложка черновику события
+    python harness.py whoami                            # имя/роль из staff
+    python harness.py tools                             # что видит агент в telegram
 
 Скрипт ничего не печатает из секретов: только факт наличия токена.
 """
@@ -66,6 +69,11 @@ def _tools() -> None:
     print("terminal in telegram toolsets:", "terminal" in enabled)
 
 
+def _id_of(result: str) -> str | None:
+    match = re.search(r"#(\d+)", str(result))
+    return match.group(1) if match else None
+
+
 def main(argv: list[str]) -> int:
     command = argv[1] if len(argv) > 1 else "publish"
     print(
@@ -82,10 +90,29 @@ def main(argv: list[str]) -> int:
     try:
         if command == "publish":
             text = argv[2] if len(argv) > 2 else "Плагин мафии: проверка контура"
-            result = registry.dispatch("publish_post", {"text": text})
-            match = re.search(r"#(\d+)", str(result))
+            args: dict[str, object] = {"text": text}
+            if len(argv) > 3:
+                args["cover_path"] = argv[3]
+            result = registry.dispatch("publish_post", args)
             print("publish_post:", result)
-            print("post_id:", match.group(1) if match else None)
+            print("post_id:", _id_of(result))
+        elif command == "upload":
+            print("upload_media:", registry.dispatch("upload_media", {"file_path": argv[2]}))
+        elif command == "create_event":
+            event_args: dict[str, object] = {"title": argv[2], "starts_at": argv[3]}
+            if len(argv) > 4:
+                event_args["cover_path"] = argv[4]
+            result = registry.dispatch("create_event", event_args)
+            print("create_event:", result)
+            print("event_id:", _id_of(result))
+        elif command == "set_cover":
+            print(
+                "set_event_cover:",
+                registry.dispatch(
+                    "set_event_cover",
+                    {"event_id": int(argv[2]), "file_path": argv[3]},
+                ),
+            )
         elif command == "delete":
             print("delete_post:", registry.dispatch("delete_post", {"post_id": int(argv[2])}))
         elif command == "edit":
