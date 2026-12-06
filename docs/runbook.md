@@ -303,3 +303,125 @@ docker compose exec -T api ruff check .
 * Нет ретраев с backoff: после `attempts >= 3` строка помечается `failed`.
 * `DELETE` регистрации — только статус `cancelled`, история сохраняется.
 * Бот не читает БД: всё через внутренний API и `X-Admin-Token`.
+
+## 17. Плагин мафии в контейнере hermes-tg (админ-бот)
+
+Инструменты клуба живут в плагине Hermes `plugins/mafia_hermes/` (репозиторий), а в
+контейнере — копия в `/opt/hermes-tg/data/plugins/mafia_hermes`. Это именно плагин
+(не MCP): инструменты исполняются в процессе gateway и поэтому видят сессию
+(`gateway.session_context`), откуда берут tg_id автора.
+
+### 17.1. Что даёт плагин
+
+| Инструмент | Что делает | API |
+|---|---|---|
+| `publish_post` | пост свободным текстом в канал | `POST /api/posts` |
+| `edit_post` | заменить текст поста | `PUT /api/posts/{id}` |
+| `delete_post` | снять пост и удалить сообщение | `DELETE /api/posts/{id}` |
+| `list_posts` | посты за окно времени | `GET /api/posts` |
+| `create_event` | создать игровой день/турнир | `POST /api/events` |
+| `add_registration` | записать участника | `POST /api/events/{id}/registrations` |
+| `enter_results` | создать партию и внести результаты | `POST /api/events/{id}/games` + `PUT /api/games/{id}/results` |
+| `whoami` | tg_id, имя и роль из `staff` | `GET /api/staff` |
+
+Авторство: каждый пишущий инструмент читает `HERMES_SESSION_USER_ID` и
+`HERMES_SESSION_USER_NAME` и отправляет `X-Actor-Tg-Id` + `X-Api-Token`.
+Параметра `author`/`author_tg_id` в схемах нет вообще — промптом автора не подменить.
+Тело `POST /api/posts` идёт без автора: API берёт его из заголовка.
+
+### 17.2. Окружение контейнера (`/opt/hermes-tg/data/.env`, mode 600, uid 10000)
+
+```
+MAFIA_API_TOKEN=<токен плагина>      # X-Api-Token; секрет, в git и логи не попадает
+MAFIA_API_URL=http://api:8080        # сеть mafia_default
+MAFIA_DEFAULT_TARGET_ID=22           # цель публикации по умолчанию (@drani4ak_test_chennel)
+```
+
+Токен плагина — **роль owner**: `whoami` читает справочник сотрудников, а `GET /api/staff`
+доступен только owner/service (API под плагин не меняется). Авторство при этом всё равно
+из сессии, а не из токена. Выпуск токена (значение печатается один раз, в консоль его
+лучше не выводить):
+
+```bash
+ADM=$(grep -E '^ADMIN_API_TOKEN=' /opt/mafia/.env | cut -d= -f2-)
+curl -sS -X POST http://127.0.0.1:8080/api/tokens \
+  -H "X-Admin-Token: $ADM" -H 'Content-Type: application/json' \
+  -d '{"role":"owner","label":"mafia-hermes-plugin"}'
+# {"id":199,"role":"owner","label":"mafia-hermes-plugin",...,"token":"<один раз>"}
+```
+
+Сотрудник для `whoami` заводится один раз (tg_id должен совпадать с тем, кто пишет боту):
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/staff \
+  -H "X-Admin-Token: $ADM" -H 'Content-Type: application/json' \
+  -d '{"tg_id":111,"name":"Ира","role":"staff","active":true}'
+```
+
+### 17.3. Установка / обновление
+
+```bash
+# 1. код из репозитория → каталог плагинов контейнера
+cp -r /opt/mafia/plugins/mafia_hermes /opt/hermes-tg/data/plugins/
+chown -R 10000:10000 /opt/hermes-tg/data/plugins/mafia_hermes
+chmod -R a+rX /opt/hermes-tg/data/plugins/mafia_hermes
+
+# 2. включить плагин и его набор инструментов для telegram
+docker exec hermes-tg hermes plugins enable mafia_hermes
+docker exec hermes-tg hermes tools enable mafia_hermes --platform telegram
+
+# 3. перезапустить контейнер (подхватит .env и плагин)
+cd /opt/hermes-tg && docker compose restart gateway
+# если compose-рестарт недоступен: docker exec hermes-tg /command/s6-svc -r \
+#   /run/hermes-service/gateway-default
+```
+
+Правки кода плагина требуют повторного копирования (шаг 1) и рестарта: `/opt/mafia` в
+контейнер не смонтирован.
+
+### 17.4. Проверка
+
+```bash
+# плагин включён
+docker exec hermes-tg hermes plugins list | grep mafia_hermes
+# набор инструментов для telegram: mafia_hermes ✓, terminal ✗
+docker exec hermes-tg hermes tools list --platform telegram
+
+# живые вызовы в процессе, который видит сессию Hermes
+docker cp /opt/mafia/plugins/mafia_hermes/harness.py hermes-tg:/tmp/harness_mafia_plugin.py
+docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg \
+  /opt/hermes/.venv/bin/python /tmp/harness_mafia_plugin.py publish
+# post_id: N, автор в ответе — tg 111
+docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg \
+  /opt/hermes/.venv/bin/python /tmp/harness_mafia_plugin.py whoami
+docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg \
+  /opt/hermes/.venv/bin/python /tmp/harness_mafia_plugin.py delete N
+docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg \
+  /opt/hermes/.venv/bin/python /tmp/harness_mafia_plugin.py tools
+
+# пост в базе: автор — из сессии
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, author_tg_id, status, publication_id from content_posts order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select action, actor_tg_id, object_type, object_id from audit_log order by id desc limit 5;"
+```
+
+Юнит-тесты плагина (без Hermes, с заменителем `gateway.session_context`):
+
+```bash
+docker compose exec -T api pytest -q tests/test_plugin_mafia_hermes.py
+```
+
+### 17.5. Типовые ошибки
+
+* `Не выполнено: не задан MAFIA_API_TOKEN…` — переменной нет в `.env` контейнера или
+  контейнер не перезапускался после правки `.env`.
+* `Не выполнено: в сессии Hermes нет tg_id…` — вызов пришёл не из мессенджера (CLI/cron):
+  автора взять неоткуда, инструмент в API не ходит.
+* `Не выполнено: Ошибка API 401 … неизвестный или отозванный токен` — токен отозван
+  (`DELETE /api/tokens/{id}`); выпустить новый и обновить `.env`.
+* `Не выполнено: Ошибка API 403 …` — у токена не хватает прав (например, staff-токен на
+  `GET /api/staff`); тексты ошибок не содержат токена.
+* `Не выполнено: не задан target_id…` — не передан `target_id` и пуст
+  `MAFIA_DEFAULT_TARGET_ID`.
+

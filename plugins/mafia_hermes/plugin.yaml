@@ -1,0 +1,14 @@
+name: mafia_hermes
+version: "1.0.0"
+description: "Инструменты клуба «Мафия» для админ-бота: посты свободным текстом, события, записи, результаты партий и whoami. Автор действия берётся из сессии Hermes (X-Actor-Tg-Id); параметра author у инструментов нет, подменить автора промптом нельзя."
+author: "mafia-chat-bot"
+kind: standalone
+provides_tools:
+  - publish_post
+  - edit_post
+  - delete_post
+  - list_posts
+  - create_event
+  - add_registration
+  - enter_results
+  - whoami
