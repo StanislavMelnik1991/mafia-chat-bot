@@ -25,6 +25,7 @@ from app.schemas import (
     OutboxFailIn,
     OutboxOut,
     ParticipantsOut,
+    PlayerBrief,
     PublicationOut,
     PublishIn,
     PublishOut,
@@ -105,6 +106,9 @@ def _registration_out(
         table_no=reg.table_no or 1,
         arrival_time=reg.arrival_time,
         created_at=reg.created_at,
+        player=(
+            PlayerBrief(**brief) if (brief := services.player_brief(reg, player)) else None
+        ),
     )
 
 

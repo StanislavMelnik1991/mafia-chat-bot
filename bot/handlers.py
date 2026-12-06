@@ -37,7 +37,6 @@ from bot.texts import (
     REGISTER_FAILED,
     SKIP_DONE,
     TIME_SAVED,
-    display_user_name,
     event_text,
     looks_like_nick,
     parse_arrival_time,
@@ -164,10 +163,13 @@ async def on_join(callback: CallbackQuery, state: FSMContext, api: ApiClient) ->
         await target.answer("Запись на это событие закрыта.")
         return
 
-    player: dict[str, Any] = {"tg_id": user.id, "name": display_user_name(user)}
+    # Подсказку из профиля Telegram не отправляем: иначе новый игрок сразу
+    # получил бы ник из first_name, и вопрос «как вас записать» не задался бы
+    # ни разу. Идентичность — только tg_id, ник игрок выбирает сам.
+    identity: dict[str, Any] = {"tg_id": user.id}
     try:
         reg, created = await api.register(
-            event_id, player=player, kind="registered", source="bot_dm"
+            event_id, player=identity, kind="registered", source="bot_dm"
         )
     except ApiError as exc:
         await target.answer(API_UNAVAILABLE if exc.status_code >= 500 else REGISTER_FAILED)
@@ -179,8 +181,23 @@ async def on_join(callback: CallbackQuery, state: FSMContext, api: ApiClient) ->
         log.info("deep-link: повторная запись tg_id=%s event=%s", user.id, event_id)
         return
 
-    await state.set_state(Reg.waiting_name)
+    brief = reg.get("player")
+    brief = brief if isinstance(brief, dict) else {}
+    has_nick = bool(brief.get("has_nick"))
     await state.update_data(event_id=event_id, reg_id=reg.get("id"))
+    if has_nick:
+        # Ник уже привязан к tg_id: не спрашиваем, сразу следующий шаг записи.
+        await state.set_state(Reg.waiting_time)
+        name = str(reg.get("display") or brief.get("nick") or "")
+        await target.answer(f"Записал: {name}.\n{ASK_TIME}")
+        log.info(
+            "deep-link: tg_id=%s event=%s ник известен, вопрос о нике пропущен",
+            user.id,
+            event_id,
+        )
+        return
+
+    await state.set_state(Reg.waiting_name)
     await target.answer(ASK_NAME)
 
 
@@ -215,6 +232,16 @@ async def on_name(message: Message, state: FSMContext, api: ApiClient) -> None:
         return
 
     name = str(reg.get("display") or text)
+    brief = reg.get("player")
+    if isinstance(brief, dict) and not brief.get("has_nick"):
+        # Ник должен осесть на players по tg_id: иначе на следующем событии
+        # спросим ещё раз. Сигнал в лог — повод разобраться с API.
+        log.warning(
+            "ник не сохранился на игроке tg_id=%s event=%s: %s",
+            message.from_user.id,
+            event_id,
+            brief,
+        )
     await state.set_state(Reg.waiting_time)
     await state.update_data(event_id=event_id, reg_id=reg.get("id"))
     await message.answer(f"Записал: {name}.\n{ASK_TIME}")
@@ -353,13 +380,11 @@ async def _cancel(message: Message, args: str | None, state: FSMContext, api: Ap
     created_probe = False
     if not isinstance(reg_id, int):
         # API не отдаёт tg_id участников: идемпотентный POST находит запись по tg_id.
+        # Подсказку имени не шлём — иначе проба создала бы игроку ник из профиля.
         try:
             reg, created_probe = await api.register(
                 event_id,
-                player={
-                    "tg_id": message.from_user.id,
-                    "name": display_user_name(message.from_user),
-                },
+                player={"tg_id": message.from_user.id},
                 kind="registered",
                 source="bot_dm",
             )

@@ -71,7 +71,34 @@ def event_json(event_id: int = 7, **overrides: Any) -> dict[str, Any]:
     return payload
 
 
-def registration_json(reg_id: int = 42, display: str = "Волк", **overrides: Any) -> dict[str, Any]:
+def player_json(
+    player_id: int = 9,
+    *,
+    tg_id: int | None = USER_ID,
+    nick: str | None = None,
+    display: str | None = None,
+    has_nick: bool | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Объект ``player`` ответа регистрации; has_nick по умолчанию — из ника."""
+    payload: dict[str, Any] = {
+        "id": player_id,
+        "tg_id": tg_id,
+        "nick": nick,
+        "display": display if display is not None else (nick or f"Игрок {player_id}"),
+        "has_nick": bool(nick) if has_nick is None else has_nick,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def registration_json(
+    reg_id: int = 42,
+    display: str = "Волк",
+    *,
+    player: dict[str, Any] | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "id": reg_id,
         "event_id": 7,
@@ -86,6 +113,7 @@ def registration_json(reg_id: int = 42, display: str = "Волк", **overrides: 
         "table_no": 1,
         "arrival_time": None,
         "created_at": "2026-12-06T10:00:00+00:00",
+        "player": player if player is not None else player_json(display=display),
     }
     payload.update(overrides)
     return payload

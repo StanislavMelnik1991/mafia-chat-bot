@@ -205,6 +205,20 @@ class RegistrationPatchIn(BaseModel):
         return cleaned
 
 
+class PlayerBrief(BaseModel):
+    """Связка tg_id ↔ ник: кто именно записался (объект ``player`` ответа).
+
+    ``has_nick`` — у игрока заполнены nick_display/nick_slug, то есть ник уже
+    известен и спрашивать его второй раз не нужно.
+    """
+
+    id: int
+    tg_id: int | None
+    nick: str | None
+    display: str
+    has_nick: bool
+
+
 class RegistrationOut(BaseModel):
     id: int
     event_id: int
@@ -219,6 +233,8 @@ class RegistrationOut(BaseModel):
     table_no: int
     arrival_time: str | None
     created_at: datetime
+    # None у анонима: строки players у него нет.
+    player: PlayerBrief | None = None
 
 
 class ParticipantsOut(BaseModel):

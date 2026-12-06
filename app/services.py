@@ -68,6 +68,32 @@ def registration_kind(reg: models.Registration, player: models.Player | None) ->
     return "registered"
 
 
+def player_has_nick(player: models.Player | None) -> bool:
+    """Ник у игрока уже есть (nick_display и slug заполнены) — спрашивать нечего.
+
+    Только каноничный ник считается известным: строка, где остался один
+    ``nick_display`` без slug, ещё не прошла канонизацию.
+    """
+    if player is None:
+        return False
+    return bool(player.nick_display and player.nick_slug)
+
+
+def player_brief(
+    reg: models.Registration, player: models.Player | None
+) -> dict[str, Any] | None:
+    """Объект ``player`` ответа регистрации: id, tg_id, ник и признак has_nick."""
+    if player is None:
+        return None
+    return {
+        "id": player.id,
+        "tg_id": player.tg_id,
+        "nick": player.nick_display,
+        "display": display_name(reg, player),
+        "has_nick": player_has_nick(player),
+    }
+
+
 def participant(reg: models.Registration, player: models.Player | None) -> Participant:
     kind = registration_kind(reg, player)
     if kind == "guest":
@@ -125,6 +151,7 @@ async def participants_view(session: AsyncSession, event_id: int) -> list[dict[s
                 "table_no": reg.table_no or 1,
                 "arrival_time": reg.arrival_time,
                 "created_at": reg.created_at,
+                "player": player_brief(reg, player),
             }
         )
     return result
