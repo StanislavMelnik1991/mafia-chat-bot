@@ -1,4 +1,4 @@
-"""Обработчики лички: deep-link, запись игрока, время прибытия, гость, отмена."""
+"""Обработчики лички: deep-link, запись игрока в один шаг, отмена."""
 
 from __future__ import annotations
 
@@ -18,28 +18,19 @@ from bot.schedule import schedule_text
 from bot.texts import (
     ALREADY_REGISTERED,
     API_UNAVAILABLE,
-    ASK_GUEST,
-    ASK_GUEST_TIME,
-    ASK_MORE_GUESTS,
     ASK_NAME,
-    ASK_TIME,
     BAD_DEEP_LINK,
-    BAD_TIME,
     CANCEL_ASK_EVENT,
     CANCEL_DONE,
     CANCEL_FAILED,
     CANCEL_NOTHING,
     EVENT_NOT_FOUND,
     GREETING,
-    GUEST_EMPTY,
-    GUEST_FAILED,
     NICK_TAKEN,
     REGISTER_FAILED,
-    SKIP_DONE,
-    TIME_SAVED,
+    confirmation_text,
     event_text,
     looks_like_nick,
-    parse_arrival_time,
     seat_suffix,
 )
 
@@ -52,12 +43,12 @@ SCHEDULE_COMMANDS = ("games", "schedule", "игры")
 
 
 class Reg(StatesGroup):
-    """Состояния диалога записи в личке."""
+    """Состояния диалога записи в личке: только вопрос о нике.
+
+    Время прибытия и гостей бот не спрашивает — их вносит админ через API.
+    """
 
     waiting_name = State()
-    waiting_time = State()
-    waiting_guest = State()
-    waiting_guest_time = State()
 
 
 def join_keyboard(event_id: int) -> InlineKeyboardMarkup:
@@ -91,6 +82,23 @@ async def _place(api: ApiClient, event_id: int, reg_id: Any) -> int | None:
             seat = item.get("seat_no")
             return int(seat) if seat else index
     return None
+
+
+async def _confirm(
+    message: Message,
+    api: ApiClient,
+    settings: Settings,
+    event_id: int,
+    event: dict[str, Any] | None,
+) -> None:
+    """Единственное сообщение после записи: дата, время, место и /cancel."""
+    if event is None:
+        try:
+            event = await api.get_event(event_id)
+        except ApiError:
+            log.warning("подтверждение: событие %s недоступно, текст без деталей", event_id)
+            event = {}
+    await message.answer(confirmation_text(event, settings.app_tz))
 
 
 async def on_start(
@@ -140,8 +148,10 @@ async def on_games(message: Message, api: ApiClient, settings: Settings) -> None
     await message.answer(schedule_text(data.get("items"), settings.app_tz))
 
 
-async def on_join(callback: CallbackQuery, state: FSMContext, api: ApiClient) -> None:
-    """Кнопка «Записаться»: известного игрока не дублируем, нового спрашиваем."""
+async def on_join(
+    callback: CallbackQuery, state: FSMContext, api: ApiClient, settings: Settings
+) -> None:
+    """Кнопка «Записаться»: регистрация сразу, известного игрока не дублируем."""
     await callback.answer()
     target = callback.message
     if target is None:
@@ -181,17 +191,18 @@ async def on_join(callback: CallbackQuery, state: FSMContext, api: ApiClient) ->
         log.info("deep-link: повторная запись tg_id=%s event=%s", user.id, event_id)
         return
 
+    # Данные события/регистрации нужны /cancel без аргументов: состояние шага
+    # не включаем, но data оставляем.
+    await state.set_state(None)
+    await state.update_data(event_id=event_id, reg_id=reg.get("id"))
+
     brief = reg.get("player")
     brief = brief if isinstance(brief, dict) else {}
-    has_nick = bool(brief.get("has_nick"))
-    await state.update_data(event_id=event_id, reg_id=reg.get("id"))
-    if has_nick:
-        # Ник уже привязан к tg_id: не спрашиваем, сразу следующий шаг записи.
-        await state.set_state(Reg.waiting_time)
-        name = str(reg.get("display") or brief.get("nick") or "")
-        await target.answer(f"Записал: {name}.\n{ASK_TIME}")
+    if bool(brief.get("has_nick")):
+        # Ник уже привязан к tg_id: сразу подтверждение, вопросов нет.
+        await _confirm(target, api, settings, event_id, event)
         log.info(
-            "deep-link: tg_id=%s event=%s ник известен, вопрос о нике пропущен",
+            "deep-link: tg_id=%s event=%s ник известен, подтверждение отправлено",
             user.id,
             event_id,
         )
@@ -201,8 +212,10 @@ async def on_join(callback: CallbackQuery, state: FSMContext, api: ApiClient) ->
     await target.answer(ASK_NAME)
 
 
-async def on_name(message: Message, state: FSMContext, api: ApiClient) -> None:
-    """Ответ на «как вас записать»: ник или имя, затем вопрос о времени."""
+async def on_name(
+    message: Message, state: FSMContext, api: ApiClient, settings: Settings
+) -> None:
+    """Ответ на «как вас записать»: ник или имя, затем подтверждение записи."""
     text = (message.text or "").strip()
     if not text:
         await message.answer(ASK_NAME)
@@ -231,7 +244,6 @@ async def on_name(message: Message, state: FSMContext, api: ApiClient) -> None:
             await message.answer(API_UNAVAILABLE)
         return
 
-    name = str(reg.get("display") or text)
     brief = reg.get("player")
     if isinstance(brief, dict) and not brief.get("has_nick"):
         # Ник должен осесть на players по tg_id: иначе на следующем событии
@@ -242,141 +254,23 @@ async def on_name(message: Message, state: FSMContext, api: ApiClient) -> None:
             event_id,
             brief,
         )
-    await state.set_state(Reg.waiting_time)
+    await state.set_state(None)
     await state.update_data(event_id=event_id, reg_id=reg.get("id"))
-    await message.answer(f"Записал: {name}.\n{ASK_TIME}")
-
-
-async def on_time(message: Message, state: FSMContext, api: ApiClient) -> None:
-    """Время прибытия игрока: необязательный шаг, дальше — вопрос о госте."""
-    text = (message.text or "").strip()
-    data = await state.get_data()
-    event_id = data.get("event_id")
-    if not isinstance(event_id, int):
-        await state.clear()
-        await message.answer(GREETING)
-        return
-
-    arrival = parse_arrival_time(text)
-    if arrival is None:
-        await message.answer(BAD_TIME)
-        return
-
-    reg_id = data.get("reg_id")
-    saved = arrival
-    if isinstance(reg_id, int):
-        try:
-            updated = await api.update_registration(
-                event_id, reg_id, arrival_time=arrival
-            )
-            saved = str(updated.get("arrival_time") or arrival)
-        except ApiError as exc:
-            await message.answer(API_UNAVAILABLE if exc.status_code >= 500 else BAD_TIME)
-            return
-
-    await state.set_state(Reg.waiting_guest)
-    await state.update_data(event_id=event_id, reg_id=reg_id)
-    await message.answer(f"{TIME_SAVED.format(time=saved)}\n{ASK_GUEST}")
-
-
-async def on_time_skip(message: Message, state: FSMContext) -> None:
-    """«/skip» на шаге времени: время не сохраняем, идём к вопросу о госте."""
-    data = await state.get_data()
-    if not isinstance(data.get("event_id"), int):
-        await state.clear()
-        await message.answer(GREETING)
-        return
-    await state.set_state(Reg.waiting_guest)
-    await message.answer(ASK_GUEST)
-
-
-async def on_guest(message: Message, state: FSMContext, api: ApiClient) -> None:
-    """Гость по имени; без имени гость не создаётся. Затем — время гостя."""
-    text = (message.text or "").strip()
-    if not text:
-        await message.answer(GUEST_EMPTY)
-        return
-    data = await state.get_data()
-    event_id = data.get("event_id")
-    if not isinstance(event_id, int):
-        await state.clear()
-        await message.answer(GREETING)
-        return
-
-    try:
-        reg, _created = await api.register(
-            event_id,
-            player={"name": text},
-            kind="guest",
-            guest_of_tg_id=message.from_user.id,
-            source="guest",
-        )
-    except ApiError as exc:
-        await message.answer(GUEST_FAILED if exc.status_code < 500 else API_UNAVAILABLE)
-        return
-
-    name = str(reg.get("display") or text)
-    await state.set_state(Reg.waiting_guest_time)
-    await state.update_data(event_id=event_id, guest_reg_id=reg.get("id"))
-    await message.answer(f"Записал гостя: {name}.\n{ASK_GUEST_TIME}")
-
-
-async def on_guest_time(message: Message, state: FSMContext, api: ApiClient) -> None:
-    """Время прибытия гостя: необязательный шаг, дальше — ещё гости."""
-    text = (message.text or "").strip()
-    data = await state.get_data()
-    event_id = data.get("event_id")
-    if not isinstance(event_id, int):
-        await state.clear()
-        await message.answer(GREETING)
-        return
-
-    arrival = parse_arrival_time(text)
-    if arrival is None:
-        await message.answer(BAD_TIME)
-        return
-
-    reg_id = data.get("guest_reg_id")
-    saved = arrival
-    if isinstance(reg_id, int):
-        try:
-            updated = await api.update_registration(
-                event_id, reg_id, arrival_time=arrival
-            )
-            saved = str(updated.get("arrival_time") or arrival)
-        except ApiError as exc:
-            await message.answer(API_UNAVAILABLE if exc.status_code >= 500 else BAD_TIME)
-            return
-
-    await state.set_state(Reg.waiting_guest)
-    await state.update_data(event_id=event_id)
-    await message.answer(f"{TIME_SAVED.format(time=saved)}\n{ASK_MORE_GUESTS}")
-
-
-async def on_guest_time_skip(message: Message, state: FSMContext) -> None:
-    """«/skip» на шаге времени гостя: без времени, спрашиваем про ещё гостей."""
-    data = await state.get_data()
-    if not isinstance(data.get("event_id"), int):
-        await state.clear()
-        await message.answer(GREETING)
-        return
-    await state.set_state(Reg.waiting_guest)
-    await message.answer(ASK_MORE_GUESTS)
-
-
-async def on_skip(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer(SKIP_DONE)
+    await _confirm(message, api, settings, event_id, None)
 
 
 async def _cancel(message: Message, args: str | None, state: FSMContext, api: ApiClient) -> None:
     data = await state.get_data()
-    event_id = _event_id_from_raw(args) or data.get("event_id")
+    from_args = _event_id_from_raw(args)
+    event_id = from_args or data.get("event_id")
     if not isinstance(event_id, int):
         await message.answer(CANCEL_ASK_EVENT)
         return
 
     reg_id = data.get("reg_id")
+    if from_args is not None and from_args != data.get("event_id"):
+        # /cancel e_<id> про другое событие: reg_id из состояния к нему не относится.
+        reg_id = None
     created_probe = False
     if not isinstance(reg_id, int):
         # API не отдаёт tg_id участников: идемпотентный POST находит запись по tg_id.
@@ -438,14 +332,8 @@ def build_router() -> Router:
         F.chat.type == "private",
     )
     router.callback_query.register(on_join, F.data.startswith("join:"))
-    router.message.register(on_time_skip, Reg.waiting_time, Command("skip"))
-    router.message.register(on_guest_time_skip, Reg.waiting_guest_time, Command("skip"))
-    router.message.register(on_skip, Command("skip"))
     router.message.register(on_cancel, Command("cancel"))
     router.message.register(on_cannot_come, F.text.lower().in_(CANCEL_WORDS))
     router.message.register(on_name, Reg.waiting_name, F.text)
-    router.message.register(on_time, Reg.waiting_time, F.text)
-    router.message.register(on_guest, Reg.waiting_guest, F.text)
-    router.message.register(on_guest_time, Reg.waiting_guest_time, F.text)
     router.message.register(on_other, F.text)
     return router

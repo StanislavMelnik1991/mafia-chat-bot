@@ -2,6 +2,7 @@
 
 Ответ регистрации несёт объект ``player`` с ``has_nick``: пока ника нет —
 бот спрашивает и сохраняет его на игроке, дальше узнаёт игрока по tg_id.
+После ника сразу одно подтверждение записи — без вопросов о времени и госте.
 """
 
 from __future__ import annotations
@@ -13,12 +14,7 @@ import httpx
 import pytest
 import respx
 
-from bot.texts import (
-    ALREADY_REGISTERED,
-    ASK_NAME,
-    ASK_TIME,
-    NICK_TAKEN,
-)
+from bot.texts import ALREADY_REGISTERED, ASK_NAME, NICK_TAKEN
 from tests.bot_helpers import (
     API_BASE,
     TG_BASE,
@@ -42,6 +38,11 @@ EVENT_7 = f"{API_BASE}/api/events/7"
 REG_7 = f"{EVENT_7}/registrations"
 EVENT_8 = f"{API_BASE}/api/events/8"
 REG_8 = f"{EVENT_8}/registrations"
+
+CONFIRMATION = (
+    "Вы записаны: 07.12, понедельник 19:00, Клуб на Тестовой. "
+    "Если планы изменятся — /cancel."
+)
 
 
 @pytest.fixture
@@ -69,7 +70,7 @@ def mock_event(event_id: int = 7) -> respx.Route:
 
 @respx.mock
 async def test_new_player_asked_once_and_nick_saved(env: Any) -> None:
-    """(а) новый игрок без ника: вопрос задан один раз, ник сохранён."""
+    """(а) новый игрок без ника: вопрос задан один раз, ник сохранён, затем подтверждение."""
     mock_event()
     post = respx.post(REG_7).mock(
         side_effect=[
@@ -89,14 +90,14 @@ async def test_new_player_asked_once_and_nick_saved(env: Any) -> None:
 
     assert post.call_count == 2
     assert json_body(post.calls[-1])["player"] == {"tg_id": 111, "nick": "Волк"}
-    assert sent_texts(send)[-1] == f"Записал: Волк.\n{ASK_TIME}"
+    assert sent_texts(send) == [ASK_NAME, CONFIRMATION]
     # Вопрос прозвучал ровно один раз за весь диалог.
     assert sent_texts(send).count(ASK_NAME) == 1
 
 
 @respx.mock
 async def test_second_event_skips_question_when_nick_known(env: Any) -> None:
-    """(б) тот же игрок на другом событии: вопроса нет, регистрация создана."""
+    """(б) тот же игрок на другом событии: вопроса нет, сразу подтверждение."""
     mock_event(7)
     mock_event(8)
     post_7 = respx.post(REG_7).mock(
@@ -115,11 +116,6 @@ async def test_second_event_skips_question_when_nick_known(env: Any) -> None:
             ),
         )
     )
-    patch_8 = respx.patch(f"{REG_8}/43").mock(
-        return_value=httpx.Response(
-            200, json=registration_json(43, "Волк", event_id=8, arrival_time="19:30")
-        )
-    )
     send = mock_telegram()
 
     await feed(env.dp, env.bot, callback_update("join:7"))
@@ -132,11 +128,7 @@ async def test_second_event_skips_question_when_nick_known(env: Any) -> None:
     assert post_8.called, "регистрация на втором событии должна быть создана"
     assert json_body(post_8.calls[-1])["player"] == {"tg_id": 111}
     assert sent_texts(send).count(ASK_NAME) == 1, "вопрос о нике был только на первом событии"
-    assert sent_texts(send)[-1] == f"Записал: Волк.\n{ASK_TIME}"
-
-    # Следующий шаг после записи доступен сразу: время прибытия.
-    await feed(env.dp, env.bot, message_update("19:30"))
-    assert json_body(patch_8.calls[-1]) == {"arrival_time": "19:30"}
+    assert sent_texts(send)[-1] == CONFIRMATION
 
 
 @respx.mock
@@ -187,7 +179,7 @@ async def test_existing_player_with_tg_id_and_empty_nick_is_asked(env: Any) -> N
 
     await feed(env.dp, env.bot, message_update("Волк"))
     assert json_body(post.calls[-1])["player"] == {"tg_id": 111, "nick": "Волк"}
-    assert sent_texts(send)[-1] == f"Записал: Волк.\n{ASK_TIME}"
+    assert sent_texts(send)[-1] == CONFIRMATION
 
 
 @respx.mock
@@ -209,4 +201,4 @@ async def test_taken_nick_asks_for_another(env: Any) -> None:
 
     await feed(env.dp, env.bot, message_update("Волк2"))
     assert json_body(post.calls[-1])["player"] == {"tg_id": 111, "nick": "Волк2"}
-    assert sent_texts(send)[-1] == f"Записал: Волк2.\n{ASK_TIME}"
+    assert sent_texts(send)[-1] == CONFIRMATION

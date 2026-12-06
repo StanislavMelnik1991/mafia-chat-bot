@@ -19,10 +19,10 @@ WEEKDAYS = (
 FORMAT_LABELS = {"sport": "Спорт", "semisport": "Полуспорт", "city": "Городская"}
 
 NICK_RE = re.compile(r"^@?[A-Za-zА-Яа-яЁё0-9_.-]{2,32}$")
-TIME_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3])[:.](\d{2})(?!\d)")
 
 GREETING = (
-    "Привет! Это бот клуба: здесь можно записаться на игру и привести гостя. "
+    "Привет! Это бот клуба: здесь можно записаться на игру и отменить запись. "
+    "Гостей и время прибытия вносит администратор клуба. "
     "Откройте анонс и нажмите «Записаться». "
     "Расписание — /games"
 )
@@ -33,15 +33,7 @@ ALREADY_REGISTERED = "Вы уже записаны{seat}."
 ASK_NAME = "Как вас записать? Пришлите игровой ник или имя"
 NICK_TAKEN = "Этот ник уже занят. Пришлите другой игровой ник или имя."
 REGISTER_FAILED = "Не получилось записать. Пришлите ник или имя ещё раз."
-ASK_TIME = "Во сколько будете? Пришлите время или /skip"
-BAD_TIME = "Не понял время. Пришлите в формате 19:30 или /skip"
-ASK_GUEST = "С вами ещё кто-то? Пришлите имя гостя или /skip"
-ASK_GUEST_TIME = "Во сколько будет гость? Пришлите время или /skip"
-ASK_MORE_GUESTS = "Ещё кто-то? Пришлите имя или /skip"
-TIME_SAVED = "Записал время: {time}."
-GUEST_EMPTY = "Гость без имени не создаётся. Пришлите имя гостя или /skip."
-GUEST_FAILED = "Не получилось записать гостя. Пришлите имя ещё раз или /skip."
-SKIP_DONE = "Хорошо, больше никого не добавляю."
+CONFIRMATION = "Вы записаны: {stamp}{place}. Если планы изменятся — /cancel."
 CANCEL_ASK_EVENT = (
     "Не понял, какую запись отменить. Откройте анонс заново или пришлите /cancel e_<id>."
 )
@@ -140,14 +132,18 @@ def looks_like_nick(text: str) -> bool:
     return any(char.isalpha() for char in candidate)
 
 
-def parse_arrival_time(text: str) -> str | None:
-    """«19:30», «в 19.30», «приду к 20:00» → «19:30»/«20:00»; иначе None."""
-    match = TIME_RE.search(text or "")
-    if match is None:
-        return None
-    hour = int(match.group(1))
-    minute = int(match.group(2))
-    return f"{hour:02d}:{minute:02d}"
+def confirmation_text(event: dict[str, Any], tz: str) -> str:
+    """Подтверждение записи одной фразой: дата, день недели, время, место.
+
+    Место берётся из ``venue`` события (пусто — фраза без места), время — из
+    ``starts_at``/``ends_at`` (без конца — только начало).
+    """
+    when = fmt_when(event.get("starts_at"), tz)
+    time = fmt_time(event.get("starts_at"), event.get("ends_at"), tz)
+    stamp = when if time == when else f"{when} {time}"
+    venue = str(event.get("venue") or "").strip()
+    place = f", {venue}" if venue else ""
+    return CONFIRMATION.format(stamp=stamp, place=place)
 
 
 def seat_suffix(place: int | None) -> str:

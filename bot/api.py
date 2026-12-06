@@ -100,15 +100,16 @@ class ApiClient:
         *,
         player: dict[str, Any],
         kind: str = "registered",
-        guest_of_tg_id: int | None = None,
         source: str | None = None,
         table_no: int | None = None,
         arrival_time: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        """POST регистрации. Возвращает (регистрация, создана_ли_новая)."""
+        """POST регистрации. Возвращает (регистрация, создана_ли_новая).
+
+        Гостевые пути бот не вызывает: гостей и время прибытия вносит админ
+        через API.
+        """
         body: dict[str, Any] = {"player": player, "kind": kind}
-        if guest_of_tg_id is not None:
-            body["guest_of_tg_id"] = guest_of_tg_id
         if source is not None:
             body["source"] = source
         if table_no is not None:
