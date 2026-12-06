@@ -8,7 +8,17 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +39,7 @@ from app.schemas import (
     GameOut,
     GameResultIn,
     GamesOut,
+    MediaOut,
     OutboxDoneIn,
     OutboxFailIn,
     OutboxOut,
@@ -137,12 +148,83 @@ def _registration_out(
     )
 
 
+# --------------------------------------------------------------------------- #
+# Медиа: загрузка и отдача обложек
+# --------------------------------------------------------------------------- #
+
+
+@router.post("/media", response_model=MediaOut, status_code=status.HTTP_201_CREATED)
+async def upload_media(
+    session: SessionDep,
+    actor: StaffDep,
+    file: Annotated[UploadFile, File()],
+) -> MediaOut:
+    """Загрузить обложку: JPEG/PNG/WebP, размер до MEDIA_MAX_BYTES.
+
+    Формат определяется по магическим байтам, а не по имени файла или
+    Content-Type: иначе 415; пустой файл или больше лимита — 413. Ответ —
+    ``MediaOut`` с ``url``. Повторная загрузка тех же байтов возвращает
+    существующую строку (дедуп по sha256), второго файла на диске не появляется.
+    """
+    data = await file.read()
+    try:
+        media, _created = await services.store_media(session, data)
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    await audit(
+        session,
+        actor,
+        action="upload",
+        object_type="media",
+        object_id=media.id,
+        payload={
+            "sha256": media.sha256,
+            "content_type": media.content_type,
+            "size_bytes": media.size_bytes,
+            "path": media.path,
+        },
+    )
+    await session.commit()
+    return MediaOut.model_validate(media)
+
+
+@router.get("/media/{media_id}", response_class=FileResponse)
+async def get_media(
+    media_id: int, session: SessionDep, _actor: StaffDep
+) -> FileResponse:
+    """Отдать байты обложки: content_type из строки и immutable-кеш на год.
+
+    404 — если строки нет или файл по её пути удалён руками.
+    """
+    try:
+        media = await services.get_media(session, media_id)
+    except services.DomainError as exc:
+        raise _as_http(exc) from exc
+    path = services.media_file_path(media)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"файл медиа {media_id} не найден")
+    return FileResponse(
+        path,
+        media_type=media.content_type,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
 @router.post("/events", response_model=EventOut, status_code=status.HTTP_201_CREATED)
 async def create_event(
     data: EventCreate, session: SessionDep, actor: StaffDep
 ) -> models.Event:
-    """Создать событие. Валидация: starts_at в будущем, capacity > 0."""
-    event = await services.create_event(session, data)
+    """Создать событие. Валидация: starts_at в будущем, capacity > 0.
+
+    ``cover_media_id`` — id уже загруженного файла (``POST /api/media``);
+    несуществующий id — 422 с текстом, а не 500 от внешнего ключа.
+    """
+    try:
+        event = await services.create_event(session, data)
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
     await audit(
         session,
         actor,
@@ -153,6 +235,7 @@ async def create_event(
             "title": event.title,
             "kind": event.kind,
             "starts_at": event.starts_at.isoformat(),
+            "cover_media_id": event.cover_media_id,
         },
     )
     await session.commit()
@@ -206,6 +289,71 @@ async def get_event(event_id: int, session: SessionDep, _actor: StaffDep) -> Eve
         **base.model_dump(),
         publications=[PublicationOut.model_validate(p) for p in publications],
     )
+
+
+@router.post("/events/{event_id}/cover", response_model=EventOut)
+async def upload_event_cover(
+    event_id: int,
+    session: SessionDep,
+    actor: StaffDep,
+    file: Annotated[UploadFile, File()],
+) -> models.Event:
+    """Загрузить файл и поставить обложку события одной операцией.
+
+    Только для черновика: у события в любом другом статусе — 409 «обложку
+    опубликованного события не меняем». Файл сохраняется по тем же правилам,
+    что и ``POST /api/media`` (415/413, дедуп по sha256).
+    """
+    try:
+        event = await services.get_event(session, event_id)
+        services.check_cover_editable(event)
+        media, _created = await services.store_media(session, await file.read())
+        await services.set_event_cover(session, event, media)
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    await audit(
+        session,
+        actor,
+        action="upload_cover",
+        object_type="event",
+        object_id=event.id,
+        payload={
+            "media_id": media.id,
+            "sha256": media.sha256,
+            "content_type": media.content_type,
+        },
+    )
+    await session.commit()
+    return event
+
+
+@router.delete("/events/{event_id}/cover", response_model=EventOut)
+async def delete_event_cover(
+    event_id: int, session: SessionDep, actor: StaffDep
+) -> models.Event:
+    """Снять обложку (``cover_media_id = NULL``): только у черновика, иначе 409.
+
+    Идемпотентно: у события без обложки возвращает то же состояние.
+    """
+    try:
+        event = await services.get_event(session, event_id)
+        services.check_cover_editable(event)
+        previous = event.cover_media_id
+        await services.clear_event_cover(session, event)
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    await audit(
+        session,
+        actor,
+        action="delete_cover",
+        object_type="event",
+        object_id=event.id,
+        payload={"media_id": previous},
+    )
+    await session.commit()
+    return event
 
 
 @router.post(
@@ -387,9 +535,11 @@ async def list_pending(
 async def outbox_done(
     outbox_id: int, data: OutboxDoneIn, session: SessionDep, actor: ServiceDep
 ) -> models.Outbox:
-    """Отметить строку отправленной (с необязательным message_id)."""
+    """Отметить строку отправленной (message_id и photo_message_id — необязательные)."""
     try:
-        row = await services.mark_sent(session, outbox_id, data.message_id)
+        row = await services.mark_sent(
+            session, outbox_id, data.message_id, data.photo_message_id
+        )
     except services.DomainError as exc:
         await session.rollback()
         raise _as_http(exc) from exc

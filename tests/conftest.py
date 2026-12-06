@@ -53,6 +53,9 @@ async def _cleanup(session: AsyncSession) -> AsyncIterator[None]:
     audit_baseline = int(
         await session.scalar(select(func.coalesce(func.max(models.AuditLog.id), 0))) or 0
     )
+    media_baseline = int(
+        await session.scalar(select(func.coalesce(func.max(models.Media.id), 0))) or 0
+    )
     yield
     await session.rollback()
     event_ids = list(
@@ -157,6 +160,19 @@ async def _cleanup(session: AsyncSession) -> AsyncIterator[None]:
         delete(models.Staff).where(models.Staff.tg_id >= TEST_TG_FLOOR)
     )
     await session.execute(delete(models.AuditLog).where(models.AuditLog.id > audit_baseline))
+    # Медиа тестов: строки, созданные за прогон и уже никем не используемые
+    # (ссылки событий и постов сняты выше). Файлы лежат в tmp_path и уходят сами.
+    await session.execute(
+        delete(models.Media).where(
+            models.Media.id > media_baseline,
+            ~select(models.Event.id)
+            .where(models.Event.cover_media_id == models.Media.id)
+            .exists(),
+            ~select(models.ContentPost.id)
+            .where(models.ContentPost.cover_media_id == models.Media.id)
+            .exists(),
+        )
+    )
     await session.commit()
 
 

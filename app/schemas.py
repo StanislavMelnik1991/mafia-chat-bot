@@ -43,6 +43,9 @@ class EventCreate(BaseModel):
     table_capacities: list[int] | None = None
     cta_text: str | None = Field(default=None, max_length=2000)
     notes: str | None = Field(default=None, max_length=2000)
+    # Обложка: id уже загруженного файла (POST /api/media). Проверка существования —
+    # в сервисе: несуществующий id даёт 422 с текстом, а не 500 внешнего ключа.
+    cover_media_id: int | None = Field(default=None, gt=0)
 
     @field_validator("starts_at", "ends_at")
     @classmethod
@@ -89,6 +92,18 @@ class EventCreate(BaseModel):
         return self
 
 
+class MediaOut(BaseModel):
+    """Файл обложки в ответах API: метаданные и ссылка на скачивание."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    sha256: str
+    content_type: str
+    size_bytes: int
+    url: str
+
+
 class EventOut(BaseModel):
     """Событие в ответах API."""
 
@@ -108,6 +123,7 @@ class EventOut(BaseModel):
     cta_text: str | None
     status: str
     notes: str | None
+    cover: MediaOut | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -120,6 +136,7 @@ class PublicationOut(BaseModel):
     target_id: int
     kind: str
     message_id: int | None
+    photo_message_id: int | None = None
     thread_id: int | None
     rendered_hash: str | None
     updated_at: datetime
@@ -318,9 +335,14 @@ class ScheduleOut(BaseModel):
 
 
 class OutboxDoneIn(BaseModel):
-    """Тело POST /api/outbox/{id}/done."""
+    """Тело POST /api/outbox/{id}/done.
+
+    ``photo_message_id`` — номер фото-сообщения, когда фото ушло отдельно от
+    текста (подпись не влезла в лимит): пишется в ``publications`` и в payload.
+    """
 
     message_id: int | None = None
+    photo_message_id: int | None = Field(default=None, gt=0)
 
 
 class OutboxFailIn(BaseModel):
@@ -484,6 +506,8 @@ class ContentPostIn(BaseModel):
     text: str = Field(min_length=1, max_length=CONTENT_TEXT_MAX)
     event_id: int | None = Field(default=None, gt=0)
     author_tg_id: int | None = Field(default=None, gt=0)
+    # Обложка ставится только при создании поста: правкой её не меняем (см. ниже).
+    cover_media_id: int | None = Field(default=None, gt=0)
 
     @field_validator("text")
     @classmethod
@@ -496,9 +520,14 @@ class ContentPostIn(BaseModel):
 
 
 class ContentPostPatchIn(BaseModel):
-    """Тело PUT /api/posts/{id}: новый текст целиком."""
+    """Тело PUT /api/posts/{id}: новый текст целиком.
+
+    Обложку правкой не меняем: ``cover_media_id`` в теле — 422. Так у бота и
+    админки нет пути «молча подменить фото уже опубликованного поста».
+    """
 
     text: str = Field(min_length=1, max_length=CONTENT_TEXT_MAX)
+    cover_media_id: int | None = Field(default=None, gt=0)
 
     @field_validator("text")
     @classmethod
@@ -506,6 +535,17 @@ class ContentPostPatchIn(BaseModel):
         if not value.strip():
             raise ValueError("текст поста не может быть пустым")
         return value
+
+    @model_validator(mode="after")
+    def _cover_not_editable(self) -> "ContentPostPatchIn":
+        # model_fields_set различает «поле не передали» и «передали null»:
+        # обложку нельзя ни поставить, ни снять правкой.
+        if "cover_media_id" in self.model_fields_set:
+            raise ValueError(
+                "обложку поста правкой не меняем: cover_media_id задаётся только "
+                "при создании поста"
+            )
+        return self
 
 
 class ContentPostAuthor(BaseModel):
@@ -528,6 +568,7 @@ class ContentPostOut(BaseModel):
     publication_id: int | None
     message_id: int | None
     link: str | None
+    cover: MediaOut | None = None
     created_at: datetime
     updated_at: datetime
 

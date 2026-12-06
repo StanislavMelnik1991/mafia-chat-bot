@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy import (
     ARRAY,
+    CHAR,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -38,6 +39,11 @@ REGISTRATION_STATUSES = ("registered", "cancelled")
 REGISTRATION_SOURCES = ("bot_dm", "admin", "guest", "anonymous")
 PUBLICATION_KINDS = ("announce", "players", "content")
 CONTENT_POST_STATUSES = ("published", "deleted")
+# Обложки: что принимаем и в каком виде храним. Формат определяется по магическим
+# байтам, поэтому список — ровно эти три типа (см. services.sniff_media).
+MEDIA_CONTENT_TYPES = ("image/jpeg", "image/png", "image/webp")
+# Предел размера файла зашит и в CHECK таблицы media, и в настройку MEDIA_MAX_BYTES.
+MEDIA_SIZE_LIMIT = 10485760
 # kind в outbox: announce/players — посты события, content — свободный текст,
 # content_delete — снятие контент-поста (сообщение удаляется в канале).
 OUTBOX_KINDS = ("announce", "players", "content", "content_delete")
@@ -76,6 +82,43 @@ class Target(Base):
     )
 
 
+class Media(Base):
+    """Загруженный файл обложки: содержимое на диске, здесь — метаданные и путь.
+
+    ``path`` — путь относительно ``settings.media_root`` (``YYYY/MM/<sha256>.<ext>``):
+    у api и bot один и тот же том, поэтому абсолютный корень в БД не хранится.
+    ``sha256`` UNIQUE — дедупликация: повторная загрузка тех же байтов
+    возвращает эту же строку и не кладёт второй файл.
+    """
+
+    __tablename__ = "media"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[str] = mapped_column(Text, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    @property
+    def url(self) -> str:
+        """Ссылка на скачивание: её отдают MediaOut и админка."""
+        return f"/api/media/{self.id}"
+
+    __table_args__ = (
+        CheckConstraint(
+            "content_type IN ('image/jpeg', 'image/png', 'image/webp')",
+            name="ck_media_content_type",
+        ),
+        CheckConstraint(
+            "size_bytes > 0 AND size_bytes <= 10485760", name="ck_media_size_bytes"
+        ),
+        UniqueConstraint("sha256", name="uq_media_sha256"),
+    )
+
+
 class Event(Base):
     """Событие: турнир или игровой день."""
 
@@ -100,6 +143,10 @@ class Event(Base):
         String(32), nullable=False, server_default=text("'draft'")
     )
     notes: Mapped[str | None] = mapped_column(String(2000))
+    # Обложка события: файл в media. Менять можно только у draft (см. services).
+    cover_media_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("media.id")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
     )
@@ -111,6 +158,7 @@ class Event(Base):
         back_populates="event", cascade="all, delete-orphan"
     )
     publications: Mapped[list["Publication"]] = relationship(back_populates="event")
+    cover: Mapped["Media | None"] = relationship(lazy="raise_on_sql")
 
     __table_args__ = (
         CheckConstraint("kind IN ('tournament', 'game_day')", name="ck_events_kind"),
@@ -250,6 +298,8 @@ class Publication(Base):
     )
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
     message_id: Mapped[int | None] = mapped_column(BigInteger)
+    # Номер фото-сообщения, когда фото ушло отдельно от текста (подпись не влезла).
+    photo_message_id: Mapped[int | None] = mapped_column(BigInteger)
     thread_id: Mapped[int | None] = mapped_column(BigInteger)
     rendered_hash: Mapped[str | None] = mapped_column(String(64))
     updated_at: Mapped[datetime] = mapped_column(
@@ -296,6 +346,10 @@ class ContentPost(Base):
     publication_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("publications.id", ondelete="SET NULL"), unique=True
     )
+    # Обложка поста: ставится только при создании, правкой не меняется.
+    cover_media_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("media.id")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default="clock_timestamp()"
     )
@@ -305,6 +359,7 @@ class ContentPost(Base):
 
     target: Mapped["Target"] = relationship()
     publication: Mapped["Publication | None"] = relationship()
+    cover: Mapped["Media | None"] = relationship(lazy="raise_on_sql")
 
     __table_args__ = (
         CheckConstraint(
