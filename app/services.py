@@ -8,16 +8,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import models
 from app.nicks import clean_nick, nick_slug
 from app.render import Participant, players_text, render_hash
-from app.schemas import EventCreate, RegistrationIn
+from app.schemas import EventCreate, GameResultIn, RegistrationIn
 
 # Окно склейки поста «участники». Поллер бота просыпается раз в 1 с, поэтому
 # задержка «регистрация → правка поста» укладывается в 3 с (было 3 с + 2 с = до 5 с).
@@ -702,3 +703,223 @@ async def mark_failed(session: AsyncSession, outbox_id: int, error: str) -> mode
     row.last_error = error[:1000]
     await session.flush()
     return row
+
+
+# --------------------------------------------------------------------------- #
+# Учёт партий: роли, партии и результаты
+# --------------------------------------------------------------------------- #
+
+# Одна десятая — шаг шкалы; значение приходит от админа, API только округляет
+# до точности колонки NUMERIC(4,1), чтобы ответ совпадал с тем, что лежит в БД.
+POINTS_QUANT = Decimal("0.1")
+
+
+def _points(value: Decimal | None) -> Decimal | None:
+    if value is None:
+        return None
+    return value.quantize(POINTS_QUANT, rounding=ROUND_HALF_UP)
+
+
+async def create_role(
+    session: AsyncSession, *, title: str, slug: str | None = None
+) -> models.Role:
+    """Завести роль: slug либо задан, либо транслитерируется из title."""
+    cleaned_title = " ".join(title.split())
+    if not cleaned_title:
+        raise DomainError(422, "title роли не может быть пустым")
+    cleaned_slug = slug or nick_slug(cleaned_title)
+    if not cleaned_slug:
+        raise DomainError(422, "не удалось получить slug роли из title — передайте slug")
+    existing = await session.scalar(
+        select(models.Role).where(models.Role.slug == cleaned_slug)
+    )
+    if existing is not None:
+        raise DomainError(409, f"роль со slug {cleaned_slug} уже есть")
+    role = models.Role(slug=cleaned_slug, title=cleaned_title, is_active=True)
+    session.add(role)
+    await session.flush()
+    return role
+
+
+async def list_roles(session: AsyncSession) -> list[models.Role]:
+    """Все роли клуба по возрастанию id: сид, затем добавленные админом."""
+    stmt = select(models.Role).order_by(models.Role.id)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def get_game(session: AsyncSession, game_id: int) -> models.Game:
+    game = await session.get(models.Game, game_id)
+    if game is None:
+        raise DomainError(404, f"партия {game_id} не найдена")
+    return game
+
+
+async def create_game(
+    session: AsyncSession,
+    event: models.Event,
+    *,
+    seq: int | None,
+    seats_count: int,
+) -> models.Game:
+    """Создать партию; ``seq`` по умолчанию — следующий номер в событии."""
+    if seq is None:
+        last_seq = await session.scalar(
+            select(func.coalesce(func.max(models.Game.seq), 0)).where(
+                models.Game.event_id == event.id
+            )
+        )
+        seq = int(last_seq or 0) + 1
+    else:
+        duplicate = await session.scalar(
+            select(models.Game.id).where(
+                models.Game.event_id == event.id, models.Game.seq == seq
+            )
+        )
+        if duplicate is not None:
+            raise DomainError(409, f"партия с номером {seq} у события уже есть")
+    game = models.Game(
+        event_id=event.id, seq=seq, seats_count=seats_count, status="draft"
+    )
+    session.add(game)
+    await session.flush()
+    return game
+
+
+async def _participant_rows(
+    session: AsyncSession, game_ids: list[int]
+) -> dict[int, list[dict[str, Any]]]:
+    """Участники партий с ролью, регистрацией и игроком — по порядку вставки."""
+    if not game_ids:
+        return {}
+    stmt = (
+        select(models.GameParticipant, models.Registration, models.Player, models.Role)
+        .join(
+            models.Registration,
+            models.GameParticipant.registration_id == models.Registration.id,
+        )
+        .outerjoin(models.Player, models.Registration.player_id == models.Player.id)
+        .join(models.Role, models.GameParticipant.role_id == models.Role.id)
+        .where(models.GameParticipant.game_id.in_(game_ids))
+        .order_by(models.GameParticipant.game_id, models.GameParticipant.id)
+    )
+    grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for participant, reg, player, role in (await session.execute(stmt)).all():
+        grouped[participant.game_id].append(
+            {
+                "registration_id": participant.registration_id,
+                "player_id": reg.player_id,
+                "display": display_name(reg, player),
+                "kind": registration_kind(reg, player),
+                "is_anonymous": participant.is_anonymous,
+                "role_slug": role.slug,
+                "role_title": role.title,
+                "team_result": participant.team_result,
+                "points_win": participant.points_win,
+                "points_skill": participant.points_skill,
+                "penalty": participant.penalty,
+            }
+        )
+    return grouped
+
+
+def _game_view(game: models.Game, participants: list[dict[str, Any]]) -> dict[str, Any]:
+    """Партия для ответа API: ``scored`` выводится из баллов, а не хранится."""
+    return {
+        "id": game.id,
+        "event_id": game.event_id,
+        "seq": game.seq,
+        "seats_count": game.seats_count,
+        "status": game.status,
+        "created_at": game.created_at,
+        "scored": any(item["points_win"] is not None for item in participants),
+        "participants": participants,
+    }
+
+
+async def event_games(
+    session: AsyncSession, event_id: int
+) -> list[dict[str, Any]]:
+    """Партии события по возрастанию номера вместе с участниками и scored."""
+    stmt = (
+        select(models.Game)
+        .where(models.Game.event_id == event_id)
+        .order_by(models.Game.seq, models.Game.id)
+    )
+    games = list((await session.execute(stmt)).scalars().all())
+    grouped = await _participant_rows(session, [game.id for game in games])
+    return [_game_view(game, grouped.get(game.id, [])) for game in games]
+
+
+async def game_view(session: AsyncSession, game: models.Game) -> dict[str, Any]:
+    """Одна партия в том же виде, что и в списке."""
+    grouped = await _participant_rows(session, [game.id])
+    return _game_view(game, grouped.get(game.id, []))
+
+
+async def replace_results(
+    session: AsyncSession, game: models.Game, items: list[GameResultIn]
+) -> dict[str, Any]:
+    """Идемпотентно заменить набор результатов партии в текущей транзакции.
+
+    Проверки до удаления старых строк: чужая регистрация, неизвестная роль и
+    повтор ``registration_id`` дают 422 и не портят сохранённый набор. Баллы
+    отсутствующие в теле — NULL, ноль остаётся нулём. ``is_anonymous``
+    копируется из регистрации, клиент на него не влияет.
+    """
+    reg_ids = [item.registration_id for item in items]
+    if len(set(reg_ids)) != len(reg_ids):
+        raise DomainError(422, "registration_id повторяется в наборе результатов")
+
+    registrations: dict[int, models.Registration] = {}
+    if reg_ids:
+        rows = (
+            await session.execute(
+                select(models.Registration).where(models.Registration.id.in_(reg_ids))
+            )
+        ).scalars()
+        registrations = {reg.id: reg for reg in rows}
+    for reg_id in reg_ids:
+        reg = registrations.get(reg_id)
+        if reg is None:
+            raise DomainError(422, f"регистрация {reg_id} не найдена")
+        if reg.event_id != game.event_id:
+            raise DomainError(
+                422, f"регистрация {reg_id} относится к другому событию"
+            )
+
+    slugs = {item.role_slug for item in items}
+    roles: dict[str, models.Role] = {}
+    if slugs:
+        role_rows = (
+            await session.execute(
+                select(models.Role).where(models.Role.slug.in_(slugs))
+            )
+        ).scalars()
+        roles = {role.slug: role for role in role_rows}
+    for slug in slugs:
+        if slug not in roles:
+            raise DomainError(422, f"неизвестная роль: {slug}")
+
+    await session.execute(
+        delete(models.GameParticipant).where(
+            models.GameParticipant.game_id == game.id
+        )
+    )
+    for item in items:
+        reg = registrations[item.registration_id]
+        session.add(
+            models.GameParticipant(
+                game_id=game.id,
+                registration_id=item.registration_id,
+                role_id=roles[item.role_slug].id,
+                team_result=item.team_result,
+                points_win=item.points_win,
+                points_skill=_points(item.points_skill),
+                penalty=_points(item.penalty),
+                is_anonymous=reg.is_anonymous,
+            )
+        )
+    # Партия без результатов остаётся черновиком; с результатами — played.
+    game.status = "played" if items else "draft"
+    await session.flush()
+    return await game_view(session, game)

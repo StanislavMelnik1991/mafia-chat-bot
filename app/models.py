@@ -5,6 +5,7 @@
 """
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
@@ -16,6 +17,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -36,6 +38,8 @@ REGISTRATION_STATUSES = ("registered", "cancelled")
 REGISTRATION_SOURCES = ("bot_dm", "admin", "guest", "anonymous")
 PUBLICATION_KINDS = ("announce", "players")
 OUTBOX_STATUSES = ("pending", "sent", "failed")
+GAME_STATUSES = ("draft", "played")
+TEAM_RESULTS = ("win", "lose", "na")
 
 
 class Target(Base):
@@ -290,4 +294,103 @@ class Outbox(Base):
         ),
         UniqueConstraint("event_id", "target_id", "kind", name="uq_outbox_event_target_kind"),
         Index("ix_outbox_pending", "status", "available_at"),
+    )
+
+
+class Role(Base):
+    """Роль в партии: мирный, шериф, дон, мафия и добавленные админом.
+
+    ``slug`` — машинный ключ (латиница), ``title`` — подпись для людей.
+    """
+
+    __tablename__ = "roles"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    slug: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str] = mapped_column(String(64), nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+
+    __table_args__ = (UniqueConstraint("slug", name="uq_roles_slug"),)
+
+
+class Game(Base):
+    """Партия внутри события: номер по порядку и число мест."""
+
+    __tablename__ = "games"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    event_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("events.id", ondelete="CASCADE"), nullable=False
+    )
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    seats_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'draft'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    __table_args__ = (
+        CheckConstraint("status IN ('draft', 'played')", name="ck_games_status"),
+        CheckConstraint("seq > 0", name="ck_games_seq"),
+        CheckConstraint("seats_count > 0", name="ck_games_seats_count"),
+        UniqueConstraint("event_id", "seq", name="uq_games_event_seq"),
+        Index("ix_games_event_id", "event_id"),
+    )
+
+
+class GameParticipant(Base):
+    """Результат участника в партии: роль, победа и баллы.
+
+    Баллы NULL — «не выставлены», ноль — выставленный ноль; DEFAULT нет.
+    ``is_anonymous`` копируется из регистрации: анонима сохраняем, но в
+    статистику игрока он не попадает.
+    """
+
+    __tablename__ = "game_participants"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    game_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("games.id", ondelete="CASCADE"), nullable=False
+    )
+    registration_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("registrations.id", ondelete="CASCADE"), nullable=False
+    )
+    role_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("roles.id"), nullable=False
+    )
+    team_result: Mapped[str] = mapped_column(
+        String(8), nullable=False, server_default=text("'na'")
+    )
+    points_win: Mapped[int | None] = mapped_column(Integer)
+    points_skill: Mapped[Decimal | None] = mapped_column(Numeric(4, 1))
+    penalty: Mapped[Decimal | None] = mapped_column(Numeric(4, 1))
+    is_anonymous: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "team_result IN ('win', 'lose', 'na')",
+            name="ck_game_participants_team_result",
+        ),
+        CheckConstraint(
+            "points_win IS NULL OR points_win BETWEEN 0 AND 10",
+            name="ck_game_participants_points_win",
+        ),
+        CheckConstraint(
+            "points_skill IS NULL OR points_skill BETWEEN -5 AND 5",
+            name="ck_game_participants_points_skill",
+        ),
+        CheckConstraint(
+            "penalty IS NULL OR penalty BETWEEN -10 AND 0",
+            name="ck_game_participants_penalty",
+        ),
+        UniqueConstraint(
+            "game_id", "registration_id", name="uq_game_participants_game_registration"
+        ),
+        Index("ix_game_participants_game_id", "game_id"),
     )

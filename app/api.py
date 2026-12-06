@@ -5,7 +5,7 @@
 """
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
@@ -17,6 +17,10 @@ from app.schemas import (
     EventCreate,
     EventDetail,
     EventOut,
+    GameCreate,
+    GameOut,
+    GameResultIn,
+    GamesOut,
     OutboxDoneIn,
     OutboxFailIn,
     OutboxOut,
@@ -27,6 +31,8 @@ from app.schemas import (
     RegistrationIn,
     RegistrationOut,
     RegistrationPatchIn,
+    RoleCreate,
+    RoleOut,
     ScheduleEventOut,
     ScheduleOut,
     SchedulePublicationOut,
@@ -363,3 +369,74 @@ async def list_targets(session: SessionDep) -> list[models.Target]:
     """Список целей публикации."""
     stmt = select(models.Target).order_by(models.Target.id)
     return list((await session.execute(stmt)).scalars().all())
+
+
+# --------------------------------------------------------------------------- #
+# Учёт партий: роли, партии, результаты
+# --------------------------------------------------------------------------- #
+
+
+@router.post("/roles", response_model=RoleOut, status_code=status.HTTP_201_CREATED)
+async def create_role(data: RoleCreate, session: SessionDep) -> models.Role:
+    """Завести роль клуба: slug можно не передавать — он выводится из title."""
+    try:
+        role = await services.create_role(session, title=data.title, slug=data.slug)
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    await session.commit()
+    return role
+
+
+@router.get("/roles", response_model=list[RoleOut])
+async def list_roles(session: SessionDep) -> list[models.Role]:
+    """Роли клуба: сид миграции и добавленные админом."""
+    return await services.list_roles(session)
+
+
+@router.post(
+    "/events/{event_id}/games",
+    response_model=GameOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_game(
+    event_id: int, data: GameCreate, session: SessionDep
+) -> dict[str, Any]:
+    """Создать партию события; без ``seq`` — следующий номер по порядку."""
+    try:
+        event = await services.get_event(session, event_id)
+        game = await services.create_game(
+            session, event, seq=data.seq, seats_count=data.seats_count
+        )
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    payload = await services.game_view(session, game)
+    await session.commit()
+    return payload
+
+
+@router.get("/events/{event_id}/games", response_model=GamesOut)
+async def list_games(event_id: int, session: SessionDep) -> GamesOut:
+    """Партии события с участниками; ``scored`` — есть ли выставленные баллы."""
+    try:
+        await services.get_event(session, event_id)
+    except services.DomainError as exc:
+        raise _as_http(exc) from exc
+    items = await services.event_games(session, event_id)
+    return GamesOut(event_id=event_id, items=[GameOut(**item) for item in items])
+
+
+@router.put("/games/{game_id}/results", response_model=GameOut)
+async def replace_results(
+    game_id: int, data: list[GameResultIn], session: SessionDep
+) -> dict[str, Any]:
+    """Идемпотентно заменить результаты партии одним набором."""
+    try:
+        game = await services.get_game(session, game_id)
+        payload = await services.replace_results(session, game, data)
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    await session.commit()
+    return payload

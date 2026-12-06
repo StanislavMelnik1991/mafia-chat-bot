@@ -90,11 +90,27 @@ async def _cleanup(session: AsyncSession) -> AsyncIterator[None]:
     )
     all_players = sorted(set(player_ids) | set(extra_players))
     if all_players:
-        await session.execute(delete(models.Player).where(models.Player.id.in_(all_players)))
+        # Игрок без регистраций удаляется; живые игроки вне pytest-событий
+        # остаются: иначе ON DELETE SET NULL уронил бы CHECK анонима.
+        busy = select(models.Registration.id).where(
+            models.Registration.player_id == models.Player.id
+        )
+        await session.execute(
+            delete(models.Player).where(
+                models.Player.id.in_(all_players), ~busy.exists()
+            )
+        )
     await session.execute(
         # Только цели, созданные тестами (create_target ставит префикс pytest-):
         # реальные каналы не должны удаляться прогоном pytest.
         delete(models.Target).where(models.Target.title.like(f"{TITLE_PREFIX}%"))
+    )
+    # Роли, заведённые тестами: slug транслитерируется из title с тем же префиксом.
+    await session.execute(
+        delete(models.Role).where(
+            models.Role.slug.like("pytest%")
+            | models.Role.title.like(f"{TITLE_PREFIX}%")
+        )
     )
     await session.commit()
 

@@ -2,6 +2,7 @@
 
 import re
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -310,3 +311,103 @@ class OutboxFailIn(BaseModel):
     """Тело POST /api/outbox/{id}/fail."""
 
     error: str = Field(min_length=1, max_length=1000)
+
+
+# --------------------------------------------------------------------------- #
+# Учёт партий: роли, партии, результаты
+# --------------------------------------------------------------------------- #
+
+ROLE_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+TeamResult = Literal["win", "lose", "na"]
+
+
+class RoleCreate(BaseModel):
+    """Тело POST /api/roles: подпись обязательна, slug можно задать явно."""
+
+    title: str = Field(min_length=1, max_length=64)
+    slug: str | None = Field(default=None, max_length=64)
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("title роли не может быть пустым")
+        return cleaned
+
+    @field_validator("slug")
+    @classmethod
+    def _slug(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().casefold()
+        if not ROLE_SLUG_RE.fullmatch(cleaned):
+            raise ValueError("slug роли: латиница, цифры и _, начинается с буквы")
+        return cleaned
+
+
+class RoleOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    slug: str
+    title: str
+    is_active: bool
+
+
+class GameCreate(BaseModel):
+    """Тело POST /api/events/{id}/games."""
+
+    seq: int | None = Field(default=None, ge=1)
+    seats_count: int = Field(ge=1, le=100)
+
+
+class GameResultIn(BaseModel):
+    """Результат одного участника в PUT /api/games/{id}/results.
+
+    Отсутствующее поле баллов означает NULL («не выставлены»), ноль — выставленный
+    ноль. ``is_anonymous`` в теле нет: он берётся из регистрации.
+    """
+
+    registration_id: int
+    role_slug: str = Field(min_length=1, max_length=64)
+    team_result: TeamResult = "na"
+    points_win: int | None = Field(default=None, ge=0, le=10)
+    points_skill: Decimal | None = Field(default=None, ge=-5, le=5)
+    penalty: Decimal | None = Field(default=None, ge=-10, le=0)
+
+
+class GameParticipantOut(BaseModel):
+    """Участник партии в ответах API: роль, победа, баллы, признак анонима."""
+
+    registration_id: int
+    player_id: int | None
+    display: str
+    kind: str
+    is_anonymous: bool
+    role_slug: str
+    role_title: str
+    team_result: str
+    points_win: int | None
+    points_skill: float | None
+    penalty: float | None
+
+
+class GameOut(BaseModel):
+    """Партия: шапка, участники и производный признак рейтинговой игры."""
+
+    id: int
+    event_id: int
+    seq: int
+    seats_count: int
+    status: str
+    created_at: datetime
+    scored: bool
+    participants: list[GameParticipantOut] = Field(default_factory=list)
+
+
+class GamesOut(BaseModel):
+    """Ответ GET /api/events/{id}/games: партии события по возрастанию номера."""
+
+    event_id: int
+    items: list[GameOut] = Field(default_factory=list)

@@ -130,6 +130,11 @@ make revision m="add events"   # новая пустая ревизия
 `UNIQUE(registrations.event_id, player_id)`, `UNIQUE(registrations.event_id, anon_seq)`,
 `CHECK (is_anonymous = (player_id IS NULL))`, у анонима `display_snapshot = 'Аноним N'`.
 
+Учёт партий (`0005_accounting`): `roles` (slug/подпись, сид: мирный, шериф, дон,
+мафия), `games` (`UNIQUE(event_id, seq)`, статус `draft`/`played`) и
+`game_participants` (роль, `team_result`, баллы `points_win`/`points_skill`/`penalty`
+с CHECK по диапазонам, `UNIQUE(game_id, registration_id)`).
+
 ## Внутренний API
 
 Все роуты требуют `X-Admin-Token` (кроме `/health`).
@@ -149,6 +154,28 @@ make revision m="add events"   # новая пустая ревизия
 | `GET /api/outbox/pending?limit=20` | `pending` со сроком `available_at <= now()` |
 | `POST /api/outbox/{id}/done` | `{message_id?}`: статус `sent`, `message_id` пишется в publications |
 | `POST /api/outbox/{id}/fail` | `{error}`: статус `failed`, текст ошибки в `last_error` |
+
+### Учёт партий (`0005_accounting`)
+
+| Метод и путь | Что делает |
+| --- | --- |
+| `POST /api/roles`, `GET /api/roles` | завести роль (`{title, slug?}`, slug транслитерируется из title) и список ролей |
+| `POST /api/events/{id}/games` | партия события `{seq?, seats_count}` (201); без `seq` — следующий номер |
+| `GET /api/events/{id}/games` | партии с участниками и производным `scored` |
+| `PUT /api/games/{id}/results` | идемпотентная замена набора результатов (`[{registration_id, role_slug, team_result, points_win?, points_skill?, penalty?}]`) |
+
+Баллы — значения от админа, API их только хранит: отсутствующее поле = `NULL`
+(«не выставлены»), ноль = выставленный ноль. Рейтинговой считается партия, у
+которой есть хотя бы один участник с `points_win IS NOT NULL` — это и есть
+`scored`. Анонимный участник сохраняется с `is_anonymous=true` (из регистрации),
+но в статистику игрока не попадает.
+
+```bash
+curl -sS -H "X-Admin-Token: $TOKEN" -H "Content-Type: application/json" \
+  -X PUT http://127.0.0.1:8080/api/games/34/results \
+  -d '[{"registration_id": 805, "role_slug": "mirnyi", "team_result": "win", "points_win": 10, "points_skill": 5.0}]'
+# -> 200, scored=true, participants[...]
+```
 
 Тело регистрации:
 
