@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from bot.api import ApiClient, ApiError
 from bot.config import Settings
 from bot.schedule import schedule_text
+from bot.stats import STATS_DEFAULT, parse_period, stats_answer
 from bot.texts import (
     ALREADY_REGISTERED,
     API_UNAVAILABLE,
@@ -146,6 +147,37 @@ async def on_games(message: Message, api: ApiClient, settings: Settings) -> None
         await message.answer(API_UNAVAILABLE)
         return
     await message.answer(schedule_text(data.get("items"), settings.app_tz))
+
+
+async def on_stats(message: Message, command: CommandObject, api: ApiClient) -> None:
+    """«/stats» — своя статистика в личке; аргумент — период.
+
+    Без аргумента показываем 30 дней и кнопки «7 дней», «30 дней», «Всё время»;
+    с аргументом (``/stats 30``) — только текст, без кнопок. tg_id берётся из
+    сообщения: чужие профили бот не запрашивает.
+    """
+    user = message.from_user
+    if user is None:
+        return
+    key = parse_period(command.args)
+    text, keyboard = await stats_answer(api, user.id, key or STATS_DEFAULT)
+    if key is None and keyboard is not None:
+        await message.answer(text, reply_markup=keyboard)
+    else:
+        await message.answer(text)
+
+
+async def on_stats_period(callback: CallbackQuery, api: ApiClient) -> None:
+    """Кнопка периода: пересчитать статистику за выбранное окно."""
+    await callback.answer()
+    target = callback.message
+    user = callback.from_user
+    if target is None or user is None:
+        return
+    raw = str(callback.data or "").split(":", 1)[-1]
+    key = parse_period(raw) or STATS_DEFAULT
+    text, keyboard = await stats_answer(api, user.id, key)
+    await target.answer(text, reply_markup=keyboard)
 
 
 async def on_join(
@@ -331,6 +363,11 @@ def build_router() -> Router:
         Command(*SCHEDULE_COMMANDS, ignore_case=True),
         F.chat.type == "private",
     )
+    # Статистика — только своя и только в личке; команда идёт до шагов записи.
+    router.message.register(
+        on_stats, Command("stats", ignore_case=True), F.chat.type == "private"
+    )
+    router.callback_query.register(on_stats_period, F.data.startswith("stats:"))
     router.callback_query.register(on_join, F.data.startswith("join:"))
     router.message.register(on_cancel, Command("cancel"))
     router.message.register(on_cannot_come, F.text.lower().in_(CANCEL_WORDS))

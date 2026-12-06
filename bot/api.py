@@ -94,6 +94,24 @@ class ApiClient:
         data = await self._request("GET", f"/api/events/{event_id}/participants")
         return data if isinstance(data, dict) else {}
 
+    async def player_stats(
+        self,
+        tg_id: int,
+        *,
+        date_from: str | None = None,
+    ) -> dict[str, Any]:
+        """Статистика игрока за период: ``GET /api/players/{tg_id}/stats``.
+
+        Без ``date_from`` — всё время, конец окна API берёт по текущему моменту.
+        """
+        params: dict[str, Any] = {}
+        if date_from is not None:
+            params["from"] = date_from
+        data = await self._request(
+            "GET", f"/api/players/{tg_id}/stats", params=params
+        )
+        return data if isinstance(data, dict) else {}
+
     async def register(
         self,
         event_id: int,

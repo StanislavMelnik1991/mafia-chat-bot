@@ -427,3 +427,39 @@ class GamesOut(BaseModel):
 
     event_id: int
     items: list[GameOut] = Field(default_factory=list)
+
+
+class RoleStatsOut(BaseModel):
+    """Роль игрока за период: сколько партий и сколько из них побед."""
+
+    role_slug: str
+    title: str
+    games: int
+    wins: int
+
+
+class PlayerStatsOut(BaseModel):
+    """Ответ GET /api/players/{tg_id}/stats.
+
+    ``from`` — начало окна (None — всё время), ``to`` — конец окна. Период
+    считается по дате записи партии (``games.created_at``): отдельной даты
+    игры в схеме нет. ``win_rate`` — доля побед в процентах (5 из 12 → 41.7).
+    ``rated_games`` — партии с выставленными баллами (``points_win`` не NULL),
+    ``avg_skill_points`` — средний доп. балл по ним (NULL, если навык нигде не
+    выставлен), ``total_points`` — сумма непустых баллов, доп. баллов и штрафов.
+    Гости и анонимы в счёт не идут.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    tg_id: int
+    nick: str | None
+    from_: datetime | None = Field(default=None, alias="from")
+    to: datetime
+    games: int
+    wins: int
+    win_rate: float
+    by_role: list[RoleStatsOut] = Field(default_factory=list)
+    rated_games: int
+    avg_skill_points: float | None
+    total_points: float

@@ -950,3 +950,119 @@ async def replace_results(
     game.status = "played" if items else "draft"
     await session.flush()
     return await game_view(session, game)
+
+
+# --------------------------------------------------------------------------- #
+# Статистика игрока: партии, победы, роли и баллы за период
+# --------------------------------------------------------------------------- #
+
+STATS_AVG_QUANT = Decimal("0.01")
+STATS_RATE_QUANT = Decimal("0.1")
+
+
+def _points_sum(rows: list[Any]) -> Decimal:
+    """Сумма баллов, доп. баллов и штрафов по непустым значениям.
+
+    NULL — «не выставлено», ноль — выставленный ноль: пустые слагаемые просто
+    не участвуют, поэтому партия без баллов не добавляет ничего.
+    """
+    total = Decimal("0")
+    for row in rows:
+        if row.points_win is not None:
+            total += Decimal(row.points_win)
+        if row.points_skill is not None:
+            total += Decimal(row.points_skill)
+        if row.penalty is not None:
+            total += Decimal(row.penalty)
+    return total
+
+
+async def player_stats(
+    session: AsyncSession,
+    tg_id: int,
+    *,
+    date_from: datetime | None,
+    date_to: datetime,
+) -> dict[str, Any]:
+    """Статистика игрока за период — только по его собственным регистрациям.
+
+    Период считается по дате записи партии (``games.created_at``): отдельной
+    даты игры в схеме нет, а событие может быть заведено заранее. Гости и
+    анонимы не считаются: строки берутся по регистрациям игрока с этим
+    ``tg_id``, анонимные исключаются явно (у анонима player_id вообще NULL).
+    """
+    player = await session.scalar(
+        select(models.Player).where(models.Player.tg_id == tg_id)
+    )
+    if player is None or player.kind != "registered":
+        raise DomainError(404, "игрок с таким tg_id не найден")
+
+    stmt = (
+        select(
+            models.Role.slug,
+            models.Role.title,
+            models.GameParticipant.team_result,
+            models.GameParticipant.points_win,
+            models.GameParticipant.points_skill,
+            models.GameParticipant.penalty,
+        )
+        .join(
+            models.Registration,
+            models.GameParticipant.registration_id == models.Registration.id,
+        )
+        .join(models.Game, models.GameParticipant.game_id == models.Game.id)
+        .join(models.Role, models.GameParticipant.role_id == models.Role.id)
+        .where(
+            models.Registration.player_id == player.id,
+            models.Registration.is_anonymous.is_(False),
+            models.Game.created_at <= date_to,
+        )
+        .order_by(models.Game.created_at, models.GameParticipant.id)
+    )
+    if date_from is not None:
+        stmt = stmt.where(models.Game.created_at >= date_from)
+    rows = list((await session.execute(stmt)).all())
+
+    games = len(rows)
+    wins = sum(1 for row in rows if row.team_result == "win")
+
+    by_role: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        bucket = by_role.setdefault(
+            row.slug, {"role_slug": row.slug, "title": row.title, "games": 0, "wins": 0}
+        )
+        bucket["games"] += 1
+        if row.team_result == "win":
+            bucket["wins"] += 1
+    roles = sorted(by_role.values(), key=lambda item: (-item["games"], item["title"]))
+
+    rated = [row for row in rows if row.points_win is not None]
+    skills = [Decimal(row.points_skill) for row in rated if row.points_skill is not None]
+    avg_skill = (
+        (sum(skills) / Decimal(len(skills))).quantize(
+            STATS_AVG_QUANT, rounding=ROUND_HALF_UP
+        )
+        if skills
+        else None
+    )
+    win_rate = (
+        (Decimal(wins) * 100 / Decimal(games)).quantize(
+            STATS_RATE_QUANT, rounding=ROUND_HALF_UP
+        )
+        if games
+        else Decimal("0.0")
+    )
+
+    return {
+        "tg_id": tg_id,
+        "nick": player.nick_display,
+        "from_": date_from,
+        "to": date_to,
+        "games": games,
+        "wins": wins,
+        "win_rate": float(win_rate),
+        "by_role": roles,
+        "rated_games": len(rated),
+        "avg_skill_points": None if avg_skill is None else float(avg_skill),
+        "total_points": float(_points_sum(rows)),
+    }

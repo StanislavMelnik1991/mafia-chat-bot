@@ -26,6 +26,7 @@ from app.schemas import (
     OutboxOut,
     ParticipantsOut,
     PlayerBrief,
+    PlayerStatsOut,
     PublicationOut,
     PublishIn,
     PublishOut,
@@ -444,3 +445,35 @@ async def replace_results(
         raise _as_http(exc) from exc
     await session.commit()
     return payload
+
+
+# --------------------------------------------------------------------------- #
+# Статистика игрока
+# --------------------------------------------------------------------------- #
+
+
+@router.get("/players/{tg_id}/stats", response_model=PlayerStatsOut)
+async def player_stats(
+    tg_id: int,
+    session: SessionDep,
+    date_from: Annotated[datetime | None, Query(alias="from")] = None,
+    date_to: Annotated[datetime | None, Query(alias="to")] = None,
+) -> PlayerStatsOut:
+    """Статистика игрока за период: игры, победы, роли и баллы.
+
+    Без ``from`` — всё время, без ``to`` — до текущего момента. Период считается
+    по дате записи партии. Неизвестный ``tg_id`` — 404: бот по нему говорит,
+    что профиля нет. Считаются только собственные регистрации игрока — гости и
+    анонимы в статистику не попадают.
+    """
+    start = _aware(date_from)
+    end = _aware(date_to) or datetime.now(UTC)
+    if start is not None and end < start:
+        raise HTTPException(status_code=422, detail="to должен быть позже from")
+    try:
+        payload = await services.player_stats(
+            session, tg_id, date_from=start, date_to=end
+        )
+    except services.DomainError as exc:
+        raise _as_http(exc) from exc
+    return PlayerStatsOut(**payload)
