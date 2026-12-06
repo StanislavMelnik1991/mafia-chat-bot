@@ -19,5 +19,5 @@ class Settings(BaseSettings):
     admin_api_token: str = ""
     app_tz: str = "Europe/Minsk"
     log_level: str = "INFO"
-    outbox_interval_seconds: float = Field(default=2.0, gt=0)
+    outbox_interval_seconds: float = Field(default=1.0, gt=0)
     outbox_limit: int = Field(default=20, ge=1, le=100)

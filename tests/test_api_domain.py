@@ -204,6 +204,75 @@ async def test_registration_is_idempotent(
     assert participants["items"][0]["display"] == "Вася"
 
 
+async def test_telegram_name_hint_does_not_rename_existing_player(
+    client: httpx.AsyncClient,
+) -> None:
+    """Повторный вход в бота присылает name из Telegram — он не должен менять ник."""
+    event = await create_event(client)
+    tg_id = unique_tg_id()
+    first = await register(
+        client, event["id"], player={"tg_id": tg_id, "nick": "Волк"}, kind="registered"
+    )
+    assert first.status_code == 201, first.text
+
+    again = await register(
+        client, event["id"], player={"tg_id": tg_id, "name": "Иван Петров"}, kind="registered"
+    )
+    assert again.status_code == 200, again.text
+
+    participants = (await client.get(f"/api/events/{event['id']}/participants")).json()
+    assert [item["display"] for item in participants["items"]] == ["Волк"]
+
+
+async def test_explicit_nick_updates_display_after_name_hint(
+    client: httpx.AsyncClient,
+) -> None:
+    """Сначала name из Telegram, затем явный ник: в посте должен быть ник."""
+    event = await create_event(client)
+    tg_id = unique_tg_id()
+    hint = await register(
+        client, event["id"], player={"tg_id": tg_id, "name": "Иван Петров"}, kind="registered"
+    )
+    assert hint.status_code == 201, hint.text
+    assert hint.json()["display"] == "Иван Петров"
+
+    named = await register(
+        client, event["id"], player={"tg_id": tg_id, "nick": "Драничак"}, kind="registered"
+    )
+    assert named.status_code == 200, named.text
+
+    participants = (await client.get(f"/api/events/{event['id']}/participants")).json()
+    assert [item["display"] for item in participants["items"]] == ["Драничак"]
+
+
+async def test_players_outbox_attempts_reset_on_new_registration(
+    client: httpx.AsyncClient, session: AsyncSession
+) -> None:
+    """Счётчик попыток не должен накапливать успешные правки (иначе пост замирает)."""
+    event = await create_event(client)
+    target = await create_target(client)
+    await client.post(f"/api/events/{event['id']}/publish", json={"target_id": target["id"]})
+
+    rows = await _outbox_rows(session, event["id"], "players")
+    assert len(rows) == 1
+    row = rows[0]
+    row.status = "sent"
+    row.attempts = 3
+    await session.commit()
+
+    response = await register(
+        client,
+        event["id"],
+        player={"tg_id": unique_tg_id(), "nick": "Новый"},
+        kind="registered",
+    )
+    assert response.status_code == 201, response.text
+
+    await session.refresh(row)
+    assert row.status == "pending"
+    assert row.attempts == 0
+
+
 async def test_nick_slug_uniqueness_via_api(client: httpx.AsyncClient) -> None:
     event = await create_event(client)
     first = await register(

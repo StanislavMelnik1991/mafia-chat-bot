@@ -17,7 +17,9 @@ from app.nicks import clean_nick, nick_slug
 from app.render import Participant, announce_text, players_text, render_hash
 from app.schemas import EventCreate, RegistrationIn
 
-PLAYERS_DEBOUNCE_SECONDS = 3
+# Окно склейки поста «участники». Поллер бота просыпается раз в 1 с, поэтому
+# задержка «регистрация → правка поста» укладывается в 3 с (было 3 с + 2 с = до 5 с).
+PLAYERS_DEBOUNCE_SECONDS = 1.5
 
 
 class DomainError(Exception):
@@ -224,7 +226,7 @@ async def publish_event(
 
 
 async def touch_players_post(session: AsyncSession, event_id: int) -> int:
-    """Помечает пост «участники» грязным: upsert outbox с дебаунсом 3 секунды.
+    """Помечает пост «участники» грязным: upsert outbox с дебаунсом 1.5 секунды.
 
     Возвращает число целей, которым назначена переотправка. Повторные вызовы
     обновляют ту же строку (event_id, target_id, 'players'), а не создают новую.
@@ -273,6 +275,7 @@ async def touch_players_post(session: AsyncSession, event_id: int) -> int:
                     "payload": payload,
                     "available_at": debounce,
                     "status": "pending",
+                    "attempts": 0,
                     "last_error": None,
                 },
             )
@@ -316,16 +319,25 @@ async def _find_or_create_player(
     nick_raw = data.player.nick or data.player.name
     nick = clean_nick(nick_raw) if nick_raw else None
     slug = nick_slug(nick) if nick else None
-    if nick and not slug:
-        raise DomainError(422, "ник должен содержать буквы или цифры")
-    if data.player.tg_id is None and nick is None:
-        raise DomainError(422, "нужен player.tg_id или player.nick")
+    # ``name`` — подсказка из Telegram, ``nick`` — явный выбор игрока. Существующий
+    # профиль подсказкой не переименовываем: иначе повторный вход в бота затирал бы ник.
+    explicit_nick = data.player.nick is not None
+    hint_only = not explicit_nick
 
     player: models.Player | None = None
     if data.player.tg_id is not None:
         player = await session.scalar(
             select(models.Player).where(models.Player.tg_id == data.player.tg_id)
         )
+
+    if player is not None and hint_only and player.nick_display:
+        nick = None
+        slug = None
+
+    if nick and not slug:
+        raise DomainError(422, "ник должен содержать буквы или цифры")
+    if data.player.tg_id is None and nick is None and player is None:
+        raise DomainError(422, "нужен player.tg_id или player.nick")
 
     by_slug: models.Player | None = None
     if slug is not None:
@@ -464,7 +476,8 @@ async def register(
     )
     if reg is not None:
         reg.status = "registered"
-        if reg.display_snapshot is None:
+        # Ник мог смениться (явный выбор в боте) — пост должен показывать актуальный.
+        if player.nick_display and reg.display_snapshot != player.nick_display:
             reg.display_snapshot = player.nick_display
         await touch_players_post(session, event.id)
         return reg, False

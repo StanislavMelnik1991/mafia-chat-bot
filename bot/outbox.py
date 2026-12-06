@@ -252,7 +252,7 @@ async def outbox_loop(
     api: ApiClient,
     bot: Bot,
     username: UsernameProvider,
-    interval: float = 2.0,
+    interval: float = 1.0,
     limit: int = 20,
     heartbeat_path: Path | None = None,
 ) -> None:

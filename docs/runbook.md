@@ -1,0 +1,277 @@
+# Runbook: срез A (события, участники, посты в канале)
+
+Операционка для сервиса «Мафия»: как поднять, создать событие, посмотреть очередь,
+что смотреть в логах и что делать с типовыми ошибками Telegram. Все команды ниже
+выполнялись на живом стенде (`/opt/mafia`, docker compose, тестовый канал
+`@drani4ak_test_chennel`, бот `@public_mafia_bot`).
+
+## 0. Что должно быть
+
+* Docker + docker compose, доступ к каналу у бота — администратор с правами
+  «публиковать / править / удалять».
+* `/opt/mafia/.env` с `TELEGRAM_PUBLIC_BOT_TOKEN`, `ADMIN_API_TOKEN`,
+  `POSTGRES_*`, `SITE_TZ`, `APP_TZ`. Наружу публикуется только `127.0.0.1:8080`.
+* Секреты в git не попадают; в логах токена нет (httpx на INFO заглушён,
+  aiogram-ошибки редактируются).
+
+## 1. Поднять / перезапустить
+
+```bash
+cd /opt/mafia
+docker compose up -d --build          # сборка + миграции (entrypoint: alembic upgrade head)
+docker compose ps                     # db, api, bot → Up (healthy)
+curl -fsS http://127.0.0.1:8080/health
+# {"status":"ok","db":"ok"}
+```
+
+Только перезапуск после правки кода:
+
+```bash
+docker compose build api bot
+docker compose up -d
+```
+
+`api` ждёт здоровую БД, `bot` — здоровый `api`. Healthcheck бота — файл
+`/tmp/bot-heartbeat`, который обновляет outbox-поллер (поэтому «бот жив» = поллер
+крутится, даже если Telegram временно недоступен).
+
+## 2. Логи и состояние
+
+```bash
+docker compose logs -f --tail=100 bot     # outbox: announce/players/ошибки
+docker compose logs -f --tail=100 api     # uvicorn, ошибки 4xx/5xx
+docker compose ps                          # статус и healthcheck
+docker inspect -f 'restarts={{.RestartCount}} started={{.State.StartedAt}}' mafia-bot-1
+docker compose exec -T bot python -c 'import pathlib,time; p=pathlib.Path("/tmp/bot-heartbeat"); print(round(time.time()-p.stat().st_mtime,1))'
+```
+
+Полезные строки в логах бота:
+
+* `outbox: announce отправлен ... message_id=N` — пост создан;
+* `outbox: players обновлён ... message_id=N` — правка прошла;
+* `outbox: players без изменений ...` — Telegram ответил «message is not modified»
+  (это успех, см. §8);
+* `outbox: pending недоступен: ApiError` — API лежит, поллер продолжает работать;
+* `outbox: строка N не отправлена: ...` — ошибка Telegram, строка помечена `failed`.
+
+## 3. Токен для curl (не печатать в консоль)
+
+```bash
+ADM=$(grep -E '^ADMIN_API_TOKEN=' /opt/mafia/.env | cut -d= -f2-)
+H=(-H "X-Admin-Token: $ADM" -H 'Content-Type: application/json')
+```
+
+## 4. Создать цель публикации (один раз на канал)
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/targets "${H[@]}" \
+  -d '{"chat_id":-1005968428886,"type":"channel","title":"Тест канал"}'
+# 201 {"id":22,...}
+```
+
+Повторный POST с тем же `chat_id` → `409`.
+
+## 5. Создать событие
+
+`starts_at` — с часовым поясом, строго в будущем; `format` ∈ sport|semisport|city;
+`kind` ∈ tournament|game_day. Время в постах печатается в `SITE_TZ` (по умолчанию
+Europe/Moscow).
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/events "${H[@]}" -d '{
+  "title":"Тестовый игровой день","kind":"game_day","format":"semisport",
+  "starts_at":"2026-12-12T18:30:00+03:00",
+  "venue":"Тестовая площадка","host_name":"Тест","capacity":10
+}'
+# 201 {"id":138,...,"status":"draft"}
+```
+
+## 6. Опубликовать и получить ссылку
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/events/138/publish "${H[@]}" \
+  -d '{"target_id":22}'
+# 202 {"status":"published","publications":[...],"outbox":[...]}
+sleep 3
+curl -sS http://127.0.0.1:8080/api/events/138 "${H[@]}" \
+  | jq '{id,status,posts:[.publications[]|{kind,message_id}]}'
+# announce message_id=5, players message_id=6
+# ссылка: https://t.me/drani4ak_test_chennel/5
+```
+
+Повторный `publish` не плодит посты: `publications`/`outbox` обновляются по
+уникальному ключу `(event_id, target_id, kind)` и остаются `pending`.
+
+## 7. Записи: игрок / гость / аноним, отмена
+
+```bash
+# игрок
+curl -sS -X POST http://127.0.0.1:8080/api/events/138/registrations "${H[@]}" \
+  -d '{"player":{"tg_id":111111111,"nick":"Тестовый Игрок"},"kind":"registered"}'
+# гость (guest_of_tg_id — tg_id пригласившего)
+curl -sS -X POST http://127.0.0.1:8080/api/events/138/registrations "${H[@]}" \
+  -d '{"player":{"name":"Гость Ивана"},"kind":"guest","guest_of_tg_id":111111111}'
+# аноним
+curl -sS -X POST http://127.0.0.1:8080/api/events/138/registrations "${H[@]}" \
+  -d '{"player":{},"kind":"anonymous"}'
+# кто записан
+curl -sS http://127.0.0.1:8080/api/events/138/participants "${H[@]}" | jq '.total, [.items[].display]'
+# отмена: строка остаётся со статусом cancelled
+curl -sS -X DELETE http://127.0.0.1:8080/api/events/138/registrations/185 "${H[@]}"
+```
+
+Повторная запись того же `tg_id` идемпотентна: `200` без дубля. `player.name` —
+подсказка (имя из Telegram), `player.nick` — явный ник: подсказкой существующий
+профиль не переименовывается, явный ник обновляет подпись в посте.
+
+После любой записи/отмены пост «участники» помечается грязным: outbox-upsert с
+`available_at = now() + 1.5 c`, поллер бота просыпается раз в 1 с. Фактическая
+задержка «регистрация → правка поста» на стенде — 1.5–2.5 с (правило ≤3 с).
+
+## 8. Очередь outbox
+
+```bash
+# что готово к отправке (status=pending и available_at <= now())
+curl -sS 'http://127.0.0.1:8080/api/outbox/pending?limit=20' "${H[@]}" | jq '[.[]|{id,kind,status,available_at}]'
+
+# вся очередь глазами БД
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id,event_id,kind,status,attempts,available_at,left(last_error,80) from outbox order by id desc limit 10;"
+
+# хвост публикаций: какой пост куда создан и с каким отпечатком текста
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select event_id,kind,message_id,left(rendered_hash,8) as hash from publications order by id desc limit 10;"
+```
+
+`attempts` сбрасывается в 0 при каждой новой постановке строки (иначе после трёх
+успешных правок пост «замирал» — исправлено в E2E). `failed` — разбирать
+`last_error`, после исправления причины строку можно вернуть в работу, обновив
+событие/регистрацию (upsert снова ставит `pending`).
+
+## 9. Проверить, что пост существует и актуален (без правки)
+
+Bot API не умеет читать сообщение канала, поэтому используем идемпотентную
+операцию: присылаем ровно тот же текст/markup. Ответ `message is not modified`
+означает «сообщение есть и совпадает». Любой другой ответ — пост изменился
+(или его нет).
+
+```bash
+TOKEN=$(grep -E '^TELEGRAM_PUBLIC_BOT_TOKEN=' /opt/mafia/.env | cut -d= -f2-)
+curl -sS -X POST "https://api.telegram.org/bot$TOKEN/editMessageReplyMarkup" \
+  -d chat_id=-1005968428886 -d message_id=5 \
+  --data-urlencode 'reply_markup={"inline_keyboard":[[{"text":"Записаться","url":"https://t.me/public_mafia_bot?start=e_138"}]]}'
+# 400 "message is not modified: ... exactly the same ..." → пост на месте, кнопка та же
+```
+
+Публичное веб-превью `https://t.me/s/<канал>` кэшируется и может показывать
+старую версию отредактированного поста: для проверки правок используйте Bot API,
+а не HTML-превью. Сама ссылка на пост открывается: `https://t.me/drani4ak_test_chennel/5`.
+
+## 10. Бот при падении api
+
+Проверено: `docker compose stop api`, 15 с, `docker compose start api`.
+
+* бот остаётся `running`, `RestartCount=0`, heartbeat свежий;
+* в логах раз в секунду `outbox: pending недоступен: ApiError` — это ожидаемо;
+* после `start` бот сам догоняет очередь (в логах снова `players обновлён`).
+
+Если docker CLI недоступен, тот же эффект даёт Engine API:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' --unix-socket /var/run/docker.sock \
+  -X POST 'http://localhost/containers/mafia-api-1/stop?t=10'    # 204
+curl -sS -o /dev/null -w '%{http_code}\n' --unix-socket /var/run/docker.sock \
+  -X POST 'http://localhost/containers/mafia-api-1/start'        # 204
+```
+
+## 11. 401 / 403 от Telegram
+
+| Симптом | Причина | Что делать |
+| --- | --- | --- |
+| `401 Unauthorized` на любом методе | токен неверный/отозван, в `.env` лишние кавычки/пробел | проверить `getMe` (§3), перевыпустить токен у @BotFather, обновить `.env`, `docker compose up -d bot` |
+| `403 Forbidden: bot is not a member of the channel chat` | бота нет в канале | добавить бота в канал |
+| `403 Forbidden: not enough rights to send/edit messages` | бот не админ или нет прав «публиковать/править» | выдать админку с правами post/edit/delete |
+| `400 chat not found` | неверный `chat_id`/username в `targets` | сверить `getChat`, пересоздать target (нужен новый `chat_id`) |
+| `400 message can't be edited` | пост старше лимита или удалён | бот сам отправит новый пост и удалит старый (в логах `players переотправлен`) |
+
+Проверка прав:
+
+```bash
+curl -sS "https://api.telegram.org/bot$TOKEN/getChatMember?chat_id=@drani4ak_test_chennel&user_id=$(curl -sS "https://api.telegram.org/bot$TOKEN/getMe" | jq -r .result.id)" \
+  | jq '{status:.result.status, post:.result.can_post_messages, edit:.result.can_edit_messages}'
+```
+
+## 12. «message is not modified»
+
+Это не ошибка: текст и/или markup совпали с текущими. Бот трактует ответ как
+успех (`POST /api/outbox/{id}/done`), в логе — `players без изменений`.
+
+Когда это симптом проблемы:
+
+* в логе повторяется для `announce` — кто-то повторно публикует то же событие;
+  проверьте, что нет второго воркера/дубля контейнера бота;
+* для `players` при ожидаемом изменении — значит текст в БД не изменился:
+  смотрите `payload->>'text'` строки outbox и `rendered_hash` публикации.
+
+## 13. Откат
+
+Код:
+
+```bash
+cd /opt/mafia
+git log --oneline -5
+git revert <bad-commit>          # или git reset --hard <good-commit> на стенде
+docker compose build api bot && docker compose up -d
+```
+
+Схема БД (одна ревизия назад; данные в томе сохраняются):
+
+```bash
+docker compose exec -T api alembic current
+docker compose exec -T api alembic downgrade -1
+docker compose exec -T api alembic upgrade head
+```
+
+Данные (перед рискованными работами):
+
+```bash
+docker compose exec -T db pg_dump -U mafia -d mafia -Fc > /root/mafia-$(date +%F-%H%M).dump
+# восстановление: pg_restore -U mafia -d mafia --clean --if-exists < dump
+```
+
+Полная остановка (том `pgdata` остаётся):
+
+```bash
+docker compose down          # контейнеры и сеть
+# docker compose down -v     # ВНИМАНИЕ: удалит и данные БД
+```
+
+## 14. Тесты и линт
+
+```bash
+docker compose exec -T api pytest -q
+docker compose exec -T api ruff check .
+```
+
+Тесты идут в ту же БД: уборка удаляет только события `pytest-*` и цели с
+префиксом `pytest-` (реальный канал не затрагивается).
+
+## 15. Ручная проверка deep-link (владелец, из лички)
+
+1. Открыть `https://t.me/public_mafia_bot?start=e_138` (или кнопку «Записаться»
+   под анонсом) — бот показывает карточку события и кнопку «Записаться».
+2. Нажать «Записаться» — бот спрашивает, как записать (ник).
+3. Ответить ником — бот пишет «Записал: <ник>. С вами ещё кто-то?».
+4. `/skip` — диалог закрыт.
+5. В посте «участники» появляется новая строка (в течение ≤3 с), в анонсе —
+   кнопка ведёт в личку бота.
+6. Повторный клик «Записаться» → «Вы уже записаны, место N» (без дубля).
+
+## 16. Ограничения среза A
+
+* Один канал/группа на публикацию; ветки форума (`topic_id`) поддержаны схемой, но
+  не проверены на живом форуме.
+* Нет планировщика: пост уходит сразу после `publish`/регистрации.
+* Нет ретраев с backoff: после `attempts >= 3` строка помечается `failed`.
+* `DELETE` регистрации — только статус `cancelled`, история сохраняется.
+* Бот не читает БД: всё через внутренний API и `X-Admin-Token`.

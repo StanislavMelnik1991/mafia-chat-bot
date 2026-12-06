@@ -92,7 +92,9 @@ async def _cleanup(session: AsyncSession) -> AsyncIterator[None]:
     if all_players:
         await session.execute(delete(models.Player).where(models.Player.id.in_(all_players)))
     await session.execute(
-        delete(models.Target).where(models.Target.chat_id < TEST_CHAT_CEILING)
+        # Только цели, созданные тестами (create_target ставит префикс pytest-):
+        # реальные каналы не должны удаляться прогоном pytest.
+        delete(models.Target).where(models.Target.title.like(f"{TITLE_PREFIX}%"))
     )
     await session.commit()
 

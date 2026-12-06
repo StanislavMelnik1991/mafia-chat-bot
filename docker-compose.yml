@@ -61,6 +61,8 @@ services:
       API_BASE_URL: http://api:8080
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
       APP_TZ: ${APP_TZ:-Europe/Minsk}
+      # Период outbox-поллера: с окном склейки 1.5 с даёт правку поста ≤3 с.
+      OUTBOX_INTERVAL_SECONDS: ${OUTBOX_INTERVAL_SECONDS:-1.0}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     healthcheck:
       test:
