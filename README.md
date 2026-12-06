@@ -1,14 +1,14 @@
 # mafia-chat-bot
 
 Каркас сервиса для чат-бота игры «Мафия»: FastAPI + PostgreSQL 16 + Alembic.
-Срез A — доменное ядро: события, участники (игрок / гость / аноним), очередь
-публикаций. Бот и отправка в мессенджер — в следующих задачах.
+Срез A — доменное ядро (события, участники: игрок / гость / аноним, очередь
+публикаций) и публичный Telegram-бот (aiogram 3) в личке и в канале.
 
 ## Что внутри
 
 | Путь | Назначение |
 | --- | --- |
-| `docker-compose.yml` | сервисы `db` (postgres:16-alpine) и `api` (python:3.13-slim), healthcheck'и |
+| `docker-compose.yml` | сервисы `db` (postgres:16-alpine), `api` (python:3.13-slim) и `bot`, healthcheck'и |
 | `Dockerfile`, `docker-entrypoint.sh` | сборка api, `alembic upgrade head` перед стартом uvicorn |
 | `app/main.py` | FastAPI-приложение, `GET /health` (проверяет БД) |
 | `app/api.py` | внутренний API `/api/*` (заголовок `X-Admin-Token`) |
@@ -21,6 +21,7 @@
 | `app/db.py` | async-движок SQLAlchemy 2 + asyncpg, `Base`, `check_db()` |
 | `app/config.py` | настройки из переменных окружения (pydantic-settings) |
 | `migrations/` | Alembic: `0001_initial`, `0002_domain` |
+| `bot/` | публичный бот: aiogram 3, httpx-клиент API, outbox-поллер (`python -m bot`) |
 | `tests/` | pytest: health, API домена, ограничения схемы, рендер, ники |
 | `.github/workflows/ci.yml` | CI: ruff + alembic + pytest на postgres-сервисе |
 
@@ -110,6 +111,28 @@ make revision m="add events"   # новая пустая ревизия
 
 Тексты постов рендерятся на сервере (`app/render.py`): `announce_text(event)` и
 `players_text(event, participants)`, лимит 4000 символов, при переполнении — «…и ещё N».
+
+## Бот (срез A)
+
+Сервис `bot` в compose — тот же образ, команда `python -m bot`. Переменные:
+`TELEGRAM_PUBLIC_BOT_TOKEN`, `ADMIN_API_TOKEN`, `API_BASE_URL=http://api:8080`,
+`APP_TZ=Europe/Minsk` (опционально `TELEGRAM_PUBLIC_BOT_USERNAME`).
+
+* `/start` в личке — приветствие; `/start e_<id>` (deep-link из поста) — карточка
+  события с кнопкой «Записаться»;
+* кнопка «Записаться»: известного по `tg_id` игрока API возвращает идемпотентно
+  (200) — бот отвечает «Вы уже записаны, место N»; нового спрашивает ник или имя
+  и записывает; затем предлагает добавить гостя (`kind=guest`, `guest_of_tg_id`)
+  или `/skip`;
+* «Не смогу» / `/cancel` — отмена регистрации через `DELETE`;
+* outbox-цикл раз в 2 с: `announce` → `sendMessage` с URL-кнопкой deep-link,
+  `players` → правка `editMessageText` (если сообщение известно), при
+  «message is not modified» — успех, при «not found / can't be edited» — новое
+  сообщение со старым удалением; иначе `POST /api/outbox/{id}/fail`.
+  Текст поста и `message_id` берутся из API, БД бот не читает.
+
+Тесты бота (`tests/test_bot_*.py`) работают на respx-моках Telegram Bot API и
+внутреннего API; `python -m bot` не печатает токены в лог.
 
 ## Healthcheck
 

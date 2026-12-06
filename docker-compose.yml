@@ -45,5 +45,33 @@ services:
       retries: 6
       start_period: 20s
 
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Тот же образ, что у api, но без миграций и uvicorn: public long polling.
+    entrypoint: ["python", "-m", "bot"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      TELEGRAM_PUBLIC_BOT_TOKEN: ${TELEGRAM_PUBLIC_BOT_TOKEN:-}
+      TELEGRAM_PUBLIC_BOT_USERNAME: ${TELEGRAM_PUBLIC_BOT_USERNAME:-}
+      API_BASE_URL: http://api:8080
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
+      APP_TZ: ${APP_TZ:-Europe/Minsk}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import pathlib,sys,time; p=pathlib.Path('/tmp/bot-heartbeat'); sys.exit(0 if p.exists() and time.time()-p.stat().st_mtime < 60 else 1)
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
 volumes:
   pgdata:
