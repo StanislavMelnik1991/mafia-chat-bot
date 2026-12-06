@@ -106,6 +106,31 @@ async def _cleanup(session: AsyncSession) -> AsyncIterator[None]:
                 models.Player.id.in_(all_players), ~busy.exists()
             )
         )
+    # Контент-посты тестов: их строки не привязаны к событиям, поэтому снимаем
+    # их по тестовым целям до удаления самих целей (outbox.target_id — без FK).
+    test_target_ids = list(
+        (
+            await session.execute(
+                select(models.Target.id).where(
+                    models.Target.title.like(f"{TITLE_PREFIX}%")
+                )
+            )
+        ).scalars()
+    )
+    if test_target_ids:
+        await session.execute(
+            delete(models.Outbox).where(models.Outbox.target_id.in_(test_target_ids))
+        )
+        await session.execute(
+            delete(models.ContentPost).where(
+                models.ContentPost.target_id.in_(test_target_ids)
+            )
+        )
+        await session.execute(
+            delete(models.Publication).where(
+                models.Publication.target_id.in_(test_target_ids)
+            )
+        )
     await session.execute(
         # Только цели, созданные тестами (create_target ставит префикс pytest-):
         # реальные каналы не должны удаляться прогоном pytest.

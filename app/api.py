@@ -4,6 +4,7 @@
 Все роуты ниже доступны только с ним.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
@@ -17,6 +18,10 @@ from app.schemas import (
     ApiTokenCreated,
     ApiTokenIn,
     ApiTokenOut,
+    ContentPostIn,
+    ContentPostOut,
+    ContentPostPatchIn,
+    ContentPostsOut,
     EventCreate,
     EventDetail,
     EventOut,
@@ -626,6 +631,149 @@ async def player_stats(
     except services.DomainError as exc:
         raise _as_http(exc) from exc
     return PlayerStatsOut(**payload)
+
+
+# --------------------------------------------------------------------------- #
+# Контент-посты: публикация, правка и снятие свободного текста
+# --------------------------------------------------------------------------- #
+
+
+def _audit_actor(actor: Actor, fallback_tg: int | None) -> Actor:
+    """Авторство для audit_log: заголовок/владелец токена, иначе автор поста.
+
+    Без фолбэка запись аудита сервисного вызова осталась бы без actor_tg_id —
+    а по контракту у мутаций он должен быть.
+    """
+    if actor.tg_id is not None or fallback_tg is None:
+        return actor
+    return replace(actor, tg_id=fallback_tg)
+
+
+@router.post("/posts", response_model=ContentPostOut, status_code=status.HTTP_201_CREATED)
+async def create_post(
+    data: ContentPostIn, session: SessionDep, actor: StaffDep
+) -> dict[str, Any]:
+    """Опубликовать пост свободным текстом: без рендера, текст как есть.
+
+    Пост уходит в Telegram через outbox (kind=content). Два одинаковых текста —
+    два разных поста: дедупликации по содержимому нет. Автор — ``author_tg_id``
+    из тела, а без него — актор запроса (``X-Actor-Tg-Id``/владелец токена).
+    """
+    author_tg = data.author_tg_id if data.author_tg_id is not None else actor.tg_id
+    if author_tg is None:
+        raise HTTPException(
+            status_code=422,
+            detail="нужен author_tg_id в теле или заголовок X-Actor-Tg-Id",
+        )
+    try:
+        post, row = await services.create_content_post(
+            session, data, author_tg_id=author_tg
+        )
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    payload = await services.content_post_view(session, post.id)
+    await audit(
+        session,
+        _audit_actor(actor, author_tg),
+        action="create",
+        object_type="content_post",
+        object_id=post.id,
+        payload={
+            "target_id": post.target_id,
+            "event_id": post.event_id,
+            "author_tg_id": post.author_tg_id,
+            "publication_id": post.publication_id,
+            "outbox_id": row.id,
+            "chars": len(post.text),
+        },
+    )
+    await session.commit()
+    return payload
+
+
+@router.put("/posts/{post_id}", response_model=ContentPostOut)
+async def update_post(
+    post_id: int, data: ContentPostPatchIn, session: SessionDep, actor: StaffDep
+) -> dict[str, Any]:
+    """Заменить текст поста: правка сообщения через outbox-edit с дебаунсом."""
+    try:
+        post, row = await services.update_content_post(session, post_id, data.text)
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    payload = await services.content_post_view(session, post.id)
+    if row is not None:
+        await audit(
+            session,
+            _audit_actor(actor, post.author_tg_id),
+            action="update",
+            object_type="content_post",
+            object_id=post.id,
+            payload={
+                "author_tg_id": post.author_tg_id,
+                "outbox_id": row.id,
+                "chars": len(post.text),
+            },
+        )
+    await session.commit()
+    return payload
+
+
+@router.delete("/posts/{post_id}", response_model=ContentPostOut)
+async def delete_post(
+    post_id: int, session: SessionDep, actor: StaffDep
+) -> dict[str, Any]:
+    """Снять пост: статус deleted и удаление сообщения в канале.
+
+    Идемпотентно: повторный DELETE возвращает 200 и то же состояние, второй
+    строки outbox и второго аудита не появляется.
+    """
+    try:
+        post, row = await services.delete_content_post(session, post_id)
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    payload = await services.content_post_view(session, post.id)
+    if row is not None:
+        await audit(
+            session,
+            _audit_actor(actor, post.author_tg_id),
+            action="delete",
+            object_type="content_post",
+            object_id=post.id,
+            payload={
+                "author_tg_id": post.author_tg_id,
+                "outbox_id": row.id,
+                "message_id": payload["message_id"],
+            },
+        )
+    await session.commit()
+    return payload
+
+
+@router.get("/posts", response_model=ContentPostsOut)
+async def list_posts(
+    session: SessionDep,
+    _actor: StaffDep,
+    date_from: Annotated[datetime | None, Query(alias="from")] = None,
+    date_to: Annotated[datetime | None, Query(alias="to")] = None,
+    author_tg_id: Annotated[int | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> ContentPostsOut:
+    """Посты окна создания по возрастанию времени: автор и ссылка на сообщение."""
+    start = _aware(date_from)
+    end = _aware(date_to)
+    if start is not None and end is not None and end < start:
+        raise HTTPException(status_code=422, detail="to должен быть позже from")
+    items = await services.content_posts_list(
+        session,
+        date_from=start,
+        date_to=end,
+        author_tg_id=author_tg_id,
+        limit=limit,
+    )
+    return ContentPostsOut(items=[ContentPostOut(**item) for item in items])
 
 
 # --------------------------------------------------------------------------- #

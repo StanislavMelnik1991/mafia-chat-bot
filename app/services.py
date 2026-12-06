@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import models
 from app.nicks import clean_nick, nick_slug
 from app.render import Participant, players_text, render_hash
-from app.schemas import EventCreate, GameResultIn, RegistrationIn
+from app.schemas import ContentPostIn, EventCreate, GameResultIn, RegistrationIn
 
 # Окно склейки поста «участники». Поллер бота просыпается раз в 1 с, поэтому
 # задержка «регистрация → правка поста» укладывается в 3 с (было 3 с + 2 с = до 5 с).
@@ -708,6 +708,7 @@ async def mark_sent(
     row.last_error = None
     if message_id is not None:
         row.payload = {**row.payload, "message_id": message_id}
+        publication_id = row.payload.get("publication_id")
         if row.event_id is not None:
             await session.execute(
                 update(models.Publication)
@@ -716,6 +717,13 @@ async def mark_sent(
                     models.Publication.target_id == row.target_id,
                     models.Publication.kind == row.kind,
                 )
+                .values(message_id=message_id, updated_at=func.clock_timestamp())
+            )
+        elif isinstance(publication_id, int):
+            # Контент-пост: публикация названа прямо в payload, события у неё нет.
+            await session.execute(
+                update(models.Publication)
+                .where(models.Publication.id == publication_id)
                 .values(message_id=message_id, updated_at=func.clock_timestamp())
             )
     await session.flush()
@@ -730,6 +738,332 @@ async def mark_failed(session: AsyncSession, outbox_id: int, error: str) -> mode
     row.last_error = error[:1000]
     await session.flush()
     return row
+
+
+# --------------------------------------------------------------------------- #
+# Контент-посты: свободный текст без шаблона
+# --------------------------------------------------------------------------- #
+
+CONTENT_KIND = "content"
+CONTENT_DELETE_KIND = "content_delete"
+# Окно склейки правок: несколько PUT подряд дают одну правку сообщения. Поллер
+# просыпается раз в 1 с, поэтому «PUT → текст в канале» укладывается в 3 с с
+# запасом (живой замер: 1.5–2.9 с, включая ответ Telegram на editMessageText).
+CONTENT_EDIT_DEBOUNCE_SECONDS = 0.3
+
+
+async def _lock_content_post(session: AsyncSession, post_id: int) -> models.ContentPost:
+    """Пост под блокировкой строки: параллельные PUT/DELETE не разъедутся."""
+    post = await session.scalar(
+        select(models.ContentPost)
+        .where(models.ContentPost.id == post_id)
+        .with_for_update()
+    )
+    if post is None:
+        raise DomainError(404, f"пост {post_id} не найден")
+    return post
+
+
+def _post_link(username: str | None, message_id: int | None) -> str | None:
+    """Ссылка на сообщение: канал должен быть публичным, иначе ссылки нет."""
+    if not username or message_id is None:
+        return None
+    return f"https://t.me/{username}/{message_id}"
+
+
+def _content_payload(
+    post: models.ContentPost, target: models.Target, message_id: int | None
+) -> dict[str, Any]:
+    """Payload строки outbox: сам текст и всё, что нужно боту для отправки/правки."""
+    payload: dict[str, Any] = {
+        "text": post.text,
+        "kind": CONTENT_KIND,
+        "target_id": target.id,
+        "post_id": post.id,
+        "publication_id": post.publication_id,
+        "thread_id": target.topic_id,
+    }
+    if message_id is not None:
+        payload["message_id"] = message_id
+    return payload
+
+
+async def _pending_content_row(
+    session: AsyncSession, post_id: int
+) -> models.Outbox | None:
+    """Ещё не отправленная строка этого поста: её и обновляет дебаунс правки."""
+    return await session.scalar(
+        select(models.Outbox)
+        .where(
+            models.Outbox.kind == CONTENT_KIND,
+            models.Outbox.status == "pending",
+            models.Outbox.payload["post_id"].astext == str(post_id),
+        )
+        .order_by(models.Outbox.id.desc())
+        .limit(1)
+        .with_for_update()
+    )
+
+
+async def create_content_post(
+    session: AsyncSession, data: ContentPostIn, *, author_tg_id: int
+) -> tuple[models.ContentPost, models.Outbox]:
+    """Создать пост свободным текстом и поставить его в очередь отправки.
+
+    Рендер не применяется: текст уходит в Telegram ровно таким, каким пришёл.
+    Публикация создаётся сразу (``kind='content'``, ``event_id IS NULL``) —
+    ``content_posts.publication_id`` заполнен с первой секунды, а ``message_id``
+    дописывается, когда бот отметит строку outbox отправленной.
+    """
+    target = await get_target(session, data.target_id)
+    if not target.is_active:
+        raise DomainError(409, f"цель {target.id} неактивна")
+    if data.event_id is not None:
+        await get_event(session, data.event_id)
+
+    publication = models.Publication(
+        event_id=None,
+        target_id=target.id,
+        kind=CONTENT_KIND,
+        thread_id=target.topic_id,
+        rendered_hash=render_hash(data.text),
+        updated_at=func.clock_timestamp(),
+    )
+    session.add(publication)
+    await session.flush()
+
+    post = models.ContentPost(
+        event_id=data.event_id,
+        target_id=target.id,
+        text=data.text,
+        author_tg_id=author_tg_id,
+        status="published",
+        publication_id=publication.id,
+    )
+    session.add(post)
+    await session.flush()
+
+    row = models.Outbox(
+        event_id=None,
+        target_id=target.id,
+        chat_id=target.chat_id,
+        kind=CONTENT_KIND,
+        payload=_content_payload(post, target, None),
+        available_at=func.clock_timestamp(),
+        status="pending",
+    )
+    session.add(row)
+    await session.flush()
+    return post, row
+
+
+async def update_content_post(
+    session: AsyncSession, post_id: int, text: str
+) -> tuple[models.ContentPost, models.Outbox | None]:
+    """Новый текст поста: правка уходит в outbox с дебаунсом.
+
+    Второй аргумент — None, если текст совпал с текущим: править и аудировать
+    нечего. Повторные PUT схлопываются в одну строку outbox этого поста.
+    """
+    post = await _lock_content_post(session, post_id)
+    if post.status != "published":
+        raise DomainError(409, "пост снят: правка недоступна")
+    if post.text == text:
+        return post, None
+
+    post.text = text
+    post.updated_at = func.clock_timestamp()
+    target = await get_target(session, post.target_id)
+    publication = (
+        await session.get(models.Publication, post.publication_id)
+        if post.publication_id is not None
+        else None
+    )
+    message_id = publication.message_id if publication is not None else None
+    if publication is not None:
+        publication.rendered_hash = render_hash(text)
+        publication.updated_at = func.clock_timestamp()
+
+    debounce = func.clock_timestamp() + func.make_interval(
+        0, 0, 0, 0, 0, 0, CONTENT_EDIT_DEBOUNCE_SECONDS
+    )
+    payload = _content_payload(post, target, message_id)
+    row = await _pending_content_row(session, post.id)
+    if row is None:
+        row = models.Outbox(
+            event_id=None,
+            target_id=target.id,
+            chat_id=target.chat_id,
+            kind=CONTENT_KIND,
+            payload=payload,
+            available_at=debounce,
+            status="pending",
+        )
+        session.add(row)
+    else:
+        row.chat_id = target.chat_id
+        row.payload = payload
+        row.available_at = debounce
+        row.status = "pending"
+        row.attempts = 0
+        row.last_error = None
+    await session.flush()
+    return post, row
+
+
+async def delete_content_post(
+    session: AsyncSession, post_id: int
+) -> tuple[models.ContentPost, models.Outbox | None]:
+    """Снять пост: статус deleted и удаление сообщения в канале.
+
+    Идемпотентно: повторный вызов ничего не меняет и второй строки не создаёт.
+    Если сообщение ещё не отправлено, удалять нечего — неотправленная строка
+    outbox отменяется, чтобы бот не прислал пост после снятия.
+    """
+    post = await _lock_content_post(session, post_id)
+    if post.status == "deleted":
+        return post, None
+
+    post.status = "deleted"
+    post.updated_at = func.clock_timestamp()
+    await session.execute(
+        update(models.Outbox)
+        .where(
+            models.Outbox.kind == CONTENT_KIND,
+            models.Outbox.status == "pending",
+            models.Outbox.payload["post_id"].astext == str(post.id),
+        )
+        .values(
+            status="failed",
+            attempts=models.Outbox.attempts + 1,
+            last_error="отменено: пост снят до отправки",
+        )
+    )
+
+    target = await get_target(session, post.target_id)
+    publication = (
+        await session.get(models.Publication, post.publication_id)
+        if post.publication_id is not None
+        else None
+    )
+    message_id = publication.message_id if publication is not None else None
+    if message_id is None:
+        await session.flush()
+        return post, None
+
+    row = models.Outbox(
+        event_id=None,
+        target_id=target.id,
+        chat_id=target.chat_id,
+        kind=CONTENT_DELETE_KIND,
+        payload={
+            "kind": CONTENT_DELETE_KIND,
+            "target_id": target.id,
+            "post_id": post.id,
+            "publication_id": post.publication_id,
+            "message_id": message_id,
+        },
+        available_at=func.clock_timestamp(),
+        status="pending",
+    )
+    session.add(row)
+    await session.flush()
+    return post, row
+
+
+async def content_posts_list(
+    session: AsyncSession,
+    *,
+    date_from: datetime | None,
+    date_to: datetime | None,
+    author_tg_id: int | None,
+    limit: int,
+    post_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Посты окна создания с автором и ссылкой на сообщение.
+
+    Имя автора берётся из ``staff`` (если автор — сотрудник), иначе из профиля
+    игрока по tg_id. Нет ни того, ни другого — остаётся только ``tg_id``.
+    """
+    stmt = (
+        select(
+            models.ContentPost,
+            models.Target.username,
+            models.Publication.message_id,
+        )
+        .outerjoin(models.Target, models.ContentPost.target_id == models.Target.id)
+        .outerjoin(
+            models.Publication, models.ContentPost.publication_id == models.Publication.id
+        )
+        .order_by(models.ContentPost.created_at, models.ContentPost.id)
+        .limit(limit)
+    )
+    if post_id is not None:
+        stmt = stmt.where(models.ContentPost.id == post_id)
+    if date_from is not None:
+        stmt = stmt.where(models.ContentPost.created_at >= date_from)
+    if date_to is not None:
+        stmt = stmt.where(models.ContentPost.created_at <= date_to)
+    if author_tg_id is not None:
+        stmt = stmt.where(models.ContentPost.author_tg_id == author_tg_id)
+    rows = list((await session.execute(stmt)).all())
+
+    author_ids = {post.author_tg_id for post, _username, _message_id in rows}
+    names: dict[int, str] = {}
+    if author_ids:
+        staff_rows = await session.execute(
+            select(models.Staff.tg_id, models.Staff.name).where(
+                models.Staff.tg_id.in_(author_ids)
+            )
+        )
+        names.update({int(tg_id): name for tg_id, name in staff_rows})
+        player_rows = await session.execute(
+            select(models.Player.tg_id, models.Player.nick_display).where(
+                models.Player.tg_id.in_(set(author_ids) - set(names)),
+                models.Player.kind == "registered",
+                models.Player.nick_display.is_not(None),
+            )
+        )
+        names.update({int(tg_id): nick for tg_id, nick in player_rows})
+
+    return [
+        {
+            "id": post.id,
+            "event_id": post.event_id,
+            "target_id": post.target_id,
+            "text": post.text,
+            "author_tg_id": post.author_tg_id,
+            "author": {"tg_id": post.author_tg_id, "name": names.get(post.author_tg_id)},
+            "status": post.status,
+            "publication_id": post.publication_id,
+            "message_id": message_id,
+            "link": _post_link(username, message_id),
+            "created_at": post.created_at,
+            "updated_at": post.updated_at,
+        }
+        for post, username, message_id in rows
+    ]
+
+
+async def content_post_view(
+    session: AsyncSession, post_id: int
+) -> dict[str, Any]:
+    """Один пост в том же виде, что и в списке.
+
+    Читается заново запросом, а не из памяти: после flush с ``clock_timestamp()``
+    часть полей помечена просроченной, и обращение к ним в async-коде упало бы.
+    """
+    rows = await content_posts_list(
+        session,
+        date_from=None,
+        date_to=None,
+        author_tg_id=None,
+        limit=1,
+        post_id=post_id,
+    )
+    if not rows:
+        raise DomainError(404, f"пост {post_id} не найден")
+    return rows[0]
 
 
 # --------------------------------------------------------------------------- #

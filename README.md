@@ -47,7 +47,11 @@
 * показывать игроку его статистику: `GET /api/players/{tg_id}/stats` (окно
   `from`/`to`, игры, победы, роли, партии с баллами, средний доп. балл и всего
   баллов; гости и анонимы не считаются) и команду `/stats` в личке — кнопки
-  «7 дней», «30 дней», «Всё время» или `/stats 30` без кнопок.
+  «7 дней», «30 дней», «Всё время» или `/stats 30` без кнопок;
+* публиковать посты свободным текстом без шаблона и рендера: `POST /api/posts`
+  (автор фиксируется), править сообщение `PUT /api/posts/{id}` (дебаунс, ≤3 с) и
+  снимать `DELETE /api/posts/{id}` (идемпотентно); список с автором и ссылкой —
+  `GET /api/posts?from&to&author_tg_id`.
 
 **Не умеет (честно)**
 
@@ -73,7 +77,7 @@
 | `Dockerfile`, `docker-entrypoint.sh` | сборка api, `alembic upgrade head` перед стартом uvicorn |
 | `app/main.py` | FastAPI-приложение, `GET /health` (проверяет БД) |
 | `app/api.py` | внутренний API `/api/*` (заголовок `X-Admin-Token`) |
-| `app/models.py` | доменные модели: targets, events, players, registrations, publications, outbox |
+| `app/models.py` | доменные модели: targets, events, players, registrations, publications, content_posts, outbox |
 | `app/services.py` | правила домена: регистрация, публикация, дебаунс outbox |
 | `app/render.py` | рендер поста клуба: `players_text` — шапка, столы, призыв (лимит 4000) |
 | `app/nicks.py` | канонизация ников в `nick_slug` |
@@ -81,7 +85,7 @@
 | `app/security.py` | проверка `X-Admin-Token` против `ADMIN_API_TOKEN` |
 | `app/db.py` | async-движок SQLAlchemy 2 + asyncpg, `Base`, `check_db()` |
 | `app/config.py` | настройки из переменных окружения (pydantic-settings) |
-| `migrations/` | Alembic: `0001_initial`, `0002_domain`, `0003_club_style`, `0004_target_username` |
+| `migrations/` | Alembic: `0001_initial`, `0002_domain`, `0003_club_style`, `0004_target_username`, `0005_accounting`, `0006_actors`, `0007_content_posts` |
 | `bot/` | публичный бот: aiogram 3, httpx-клиент API, outbox-поллер (`python -m bot`) |
 | `tests/` | pytest: health, API домена и расписания, ограничения схемы, рендер, ники, бот на respx-моках |
 | `docs/runbook.md` | операционка: поднять, создать событие, очередь, откат, 401/403 Telegram |
@@ -295,6 +299,42 @@ curl -sS -H "X-Admin-Token: $TOKEN" \
 `Ведущие: …`), нумерованные списки столов с пустыми местами и призыв из
 `events.cta_text`. Лимит 4000 символов, при переполнении — «…и ещё N».
 Эталон стиля — `tests/fixtures/club_style.txt`, golden-тест сравнивает рендер с ним.
+
+### Контент-посты (`0007_content_posts`)
+
+Пост свободным текстом — без шаблона и рендера: текст уходит в канал ровно таким,
+каким пришёл (лимит 4000 символов). Хранится в `content_posts` (`event_id`
+необязателен, `author_tg_id` фиксируется, `status` — `published`/`deleted`,
+`publication_id` — строка `publications` с `kind='content'`).
+
+| Метод | Что делает |
+| --- | --- |
+| `POST /api/posts` | `{target_id, text, event_id?, author_tg_id}` → строка `content_posts` + публикация + `outbox(kind='content')`; 201 |
+| `PUT /api/posts/{id}` | `{text}` → правка сообщения через `outbox` с окном склейки 0.3 с; повторные PUT до отправки схлопываются в одну строку |
+| `DELETE /api/posts/{id}` | `status='deleted'` + `outbox(kind='content_delete')`; идемпотентно — повторный DELETE отдаёт 200 и второй строки не создаёт |
+| `GET /api/posts?from&to&author_tg_id` | список с `author {tg_id, name}` и `link` вида `https://t.me/<username>/<message_id>` |
+
+Одинаковые тексты — разные посты: дедупликации по содержимому нет. `author_tg_id`
+можно не передавать — тогда автором становится актор из `X-Actor-Tg-Id` (или
+владелец токена): это путь для инструментов, у которых параметра `author` нет
+вообще. Если пост снимают до отправки, неотправленная строка `content` помечается `failed`
+(«отменено: пост снят до отправки»), чтобы бот не прислал пост после снятия.
+Если сообщение уже удалили в канале руками, правка не воскрешает пост: строка
+закрывается. Все мутации пишут `audit_log` с `action='create'|'update'|'delete'`
+и `actor_tg_id`; авторство берётся из `X-Actor-Tg-Id`/владельца токена, а без них
+— из `author_tg_id` поста (иначе запись осталась бы без актора).
+
+```bash
+curl -sS -H "X-Admin-Token: $TOKEN" -H "X-Actor-Tg-Id: 111111111" \
+  -H 'Content-Type: application/json' \
+  -d '{"target_id":22,"text":"Пятница, 20:00 — собираемся","author_tg_id":111111111}' \
+  http://127.0.0.1:8080/api/posts
+# -> 201 {"id":53,"status":"published","publication_id":365,"message_id":null,...}
+```
+
+Живой замер на `@drani4ak_test_chennel`: POST → сообщение в канале за 0.7–1.2 с,
+`publications.message_id` и `content_posts.publication_id` заполнены; PUT → текст
+в канале 1.95 с (правило ≤3 с); DELETE → сообщение удалено, повторный DELETE 200.
 
 ## Бот (срез A)
 

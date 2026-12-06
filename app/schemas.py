@@ -466,6 +466,79 @@ class PlayerStatsOut(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
+# Контент-посты: свободный текст
+# --------------------------------------------------------------------------- #
+
+CONTENT_TEXT_MAX = 4000
+
+
+class ContentPostIn(BaseModel):
+    """Тело POST /api/posts: текст уходит в канал как есть, без рендера.
+
+    ``author_tg_id`` можно не передавать: тогда автором становится актор из
+    ``X-Actor-Tg-Id`` (или владелец токена). Это нужно инструментам, которые
+    берут tg_id из сессии и не дают подменить автора параметром.
+    """
+
+    target_id: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=CONTENT_TEXT_MAX)
+    event_id: int | None = Field(default=None, gt=0)
+    author_tg_id: int | None = Field(default=None, gt=0)
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        # Текст не нормализуем: «как есть» важно для автора. Пустой и пробельный
+        # Telegram не примет, поэтому такой запрос отклоняем сразу.
+        if not value.strip():
+            raise ValueError("текст поста не может быть пустым")
+        return value
+
+
+class ContentPostPatchIn(BaseModel):
+    """Тело PUT /api/posts/{id}: новый текст целиком."""
+
+    text: str = Field(min_length=1, max_length=CONTENT_TEXT_MAX)
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("текст поста не может быть пустым")
+        return value
+
+
+class ContentPostAuthor(BaseModel):
+    """Автор поста: tg_id и человекочитаемое имя, если оно известно."""
+
+    tg_id: int
+    name: str | None = None
+
+
+class ContentPostOut(BaseModel):
+    """Пост в ответах API: текст, автор, статус и ссылка на сообщение в канале."""
+
+    id: int
+    event_id: int | None
+    target_id: int
+    text: str
+    author_tg_id: int
+    author: ContentPostAuthor
+    status: str
+    publication_id: int | None
+    message_id: int | None
+    link: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ContentPostsOut(BaseModel):
+    """Ответ GET /api/posts: посты окна по возрастанию создания."""
+
+    items: list[ContentPostOut] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
 # Акторы: сотрудники и токены (управление — только owner)
 # --------------------------------------------------------------------------- #
 

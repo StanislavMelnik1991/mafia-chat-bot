@@ -22,6 +22,22 @@ UsernameProvider = Callable[[], Awaitable[str]]
 
 NOT_MODIFIED = "message is not modified"
 CANNOT_EDIT = ("message to edit not found", "message can't be edited", "message cannot be edited")
+CANNOT_DELETE = (
+    "message to delete not found",
+    "message can't be deleted",
+    "message cannot be deleted",
+)
+
+# kind контент-поста: свободный текст. Отправка — send, если message_id ещё нет,
+# иначе edit. Снятие поста — отдельный kind: сообщение удаляется в канале.
+CONTENT_KIND = "content"
+CONTENT_DELETE_KIND = "content_delete"
+
+
+def payload_int(payload: dict[str, Any], key: str) -> int | None:
+    """Число из payload (message_id, thread_id): мусор считаем отсутствием."""
+    value = payload.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 @dataclass(frozen=True)
@@ -123,6 +139,101 @@ def join_markup(bot_username: str, event_id: int | None) -> InlineKeyboardMarkup
     )
 
 
+async def _publish_content(
+    row: OutboxRow, *, bot: Bot, api: ApiClient, text: str
+) -> None:
+    """Пост свободным текстом: отправить или поправить сообщение в канале.
+
+    Адресация — из payload: ``message_id`` (значит, пост уже отправлен) и
+    ``thread_id`` (ветка форума). Кэш публикаций событий тут не нужен и вреден:
+    у контент-поста нет ни события, ни уникального kind.
+    """
+    message_id = payload_int(row.payload, "message_id")
+    thread_id = payload_int(row.payload, "thread_id")
+    if message_id is None:
+        sent = await bot.send_message(
+            chat_id=row.chat_id,
+            text=text,
+            message_thread_id=thread_id,
+            disable_web_page_preview=True,
+        )
+        await api.outbox_done(row.id, sent.message_id)
+        log.info(
+            "outbox: content отправлен строка=%s post=%s chat=%s message_id=%s",
+            row.id,
+            payload_int(row.payload, "post_id"),
+            row.chat_id,
+            sent.message_id,
+        )
+        return
+
+    try:
+        await bot.edit_message_text(
+            chat_id=row.chat_id,
+            message_id=message_id,
+            text=text,
+            disable_web_page_preview=True,
+        )
+    except TelegramBadRequest as exc:
+        description = str(exc).lower()
+        if NOT_MODIFIED in description:
+            await api.outbox_done(row.id, message_id)
+            log.info(
+                "outbox: content без изменений строка=%s message_id=%s", row.id, message_id
+            )
+            return
+        if any(marker in description for marker in CANNOT_EDIT):
+            # Сообщение удалили в канале: пост не воскрешаем повторной отправкой,
+            # правку считаем применённой к тому, чего уже нет.
+            await api.outbox_done(row.id, message_id)
+            log.warning(
+                "outbox: content сообщение %s не отредактировать (удалено в канале), "
+                "строка=%s закрыта",
+                message_id,
+                row.id,
+            )
+            return
+        raise
+
+    await api.outbox_done(row.id, message_id)
+    log.info(
+        "outbox: content обновлён строка=%s post=%s message_id=%s",
+        row.id,
+        payload_int(row.payload, "post_id"),
+        message_id,
+    )
+
+
+async def _delete_content_message(row: OutboxRow, *, bot: Bot, api: ApiClient) -> None:
+    """Снятие контент-поста: удалить сообщение в канале.
+
+    Идемпотентно: если сообщение уже удалено (или удалить нельзя потому, что его
+    нет), строка всё равно закрывается успешно — повторный DELETE поста не должен
+    оставлять вечно падающую строку outbox.
+    """
+    message_id = payload_int(row.payload, "message_id")
+    if message_id is None:
+        await api.outbox_done(row.id, None)
+        log.info("outbox: content_delete без message_id, строка=%s закрыта", row.id)
+        return
+    try:
+        await bot.delete_message(chat_id=row.chat_id, message_id=message_id)
+    except TelegramBadRequest as exc:
+        description = str(exc).lower()
+        if not any(marker in description for marker in CANNOT_DELETE):
+            raise
+        log.info(
+            "outbox: сообщение %s уже удалено, строка=%s закрыта", message_id, row.id
+        )
+    await api.outbox_done(row.id, None)
+    log.info(
+        "outbox: content удалён строка=%s message_id=%s chat=%s",
+        row.id,
+        message_id,
+        row.chat_id,
+    )
+
+
 async def process_row(
     row: OutboxRow,
     *,
@@ -133,13 +244,22 @@ async def process_row(
 ) -> None:
     """Отправляет или правит один пост; результат фиксирует через API."""
     text = row.text
+    if row.attempts >= 3:
+        await api.outbox_fail(row.id, "превышено число попыток")
+        log.warning("outbox: строка %s исчерпала попытки (%s)", row.id, row.attempts)
+        return
+
+    if row.kind == CONTENT_DELETE_KIND:
+        await _delete_content_message(row, bot=bot, api=api)
+        return
+
     if not text.strip():
         await api.outbox_fail(row.id, "payload.text пустой")
         log.warning("outbox: строка %s без текста, помечена failed", row.id)
         return
-    if row.attempts >= 3:
-        await api.outbox_fail(row.id, "превышено число попыток")
-        log.warning("outbox: строка %s исчерпала попытки (%s)", row.id, row.attempts)
+
+    if row.kind == CONTENT_KIND:
+        await _publish_content(row, bot=bot, api=api, text=text)
         return
 
     info = await cache.info(row)

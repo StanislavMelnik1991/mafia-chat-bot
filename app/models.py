@@ -36,7 +36,11 @@ PLAYER_KINDS = ("registered", "guest")
 PLAYER_STATUSES = ("provisional", "active")
 REGISTRATION_STATUSES = ("registered", "cancelled")
 REGISTRATION_SOURCES = ("bot_dm", "admin", "guest", "anonymous")
-PUBLICATION_KINDS = ("announce", "players")
+PUBLICATION_KINDS = ("announce", "players", "content")
+CONTENT_POST_STATUSES = ("published", "deleted")
+# kind в outbox: announce/players — посты события, content — свободный текст,
+# content_delete — снятие контент-поста (сообщение удаляется в канале).
+OUTBOX_KINDS = ("announce", "players", "content", "content_delete")
 OUTBOX_STATUSES = ("pending", "sent", "failed")
 GAME_STATUSES = ("draft", "played")
 TEAM_RESULTS = ("win", "lose", "na")
@@ -260,6 +264,57 @@ class Publication(Base):
         UniqueConstraint(
             "event_id", "target_id", "kind", name="uq_publications_event_target_kind"
         ),
+    )
+
+
+class ContentPost(Base):
+    """Пост свободным текстом: без шаблона, автор фиксируется, статус — published/deleted.
+
+    ``event_id`` необязателен: пост может быть про событие, а может быть просто
+    объявлением. В Telegram пост живёт как ``publications`` с ``kind='content'``
+    и ``event_id IS NULL`` — ссылка на неё в ``publication_id``. ``message_id``
+    появляется после отправки через outbox, поэтому ``publication_id`` заполняется
+    сразу, а номер сообщения — по факту ``outbox/done``.
+    """
+
+    __tablename__ = "content_posts"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    event_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("events.id", ondelete="SET NULL")
+    )
+    target_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("targets.id", ondelete="CASCADE"), nullable=False
+    )
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    author_tg_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # Колонка ``text`` перекрывает импортированный ``text()`` в теле класса, поэтому
+    # server_default задан строками: SQLAlchemy подставляет их как текст SQL.
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default="'published'"
+    )
+    publication_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("publications.id", ondelete="SET NULL"), unique=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default="clock_timestamp()"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default="clock_timestamp()"
+    )
+
+    target: Mapped["Target"] = relationship()
+    publication: Mapped["Publication | None"] = relationship()
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('published', 'deleted')", name="ck_content_posts_status"
+        ),
+        CheckConstraint("char_length(text) > 0", name="ck_content_posts_text_nonempty"),
+        CheckConstraint("char_length(text) <= 4000", name="ck_content_posts_text_length"),
+        Index("ix_content_posts_target_id", "target_id"),
+        Index("ix_content_posts_author_created", "author_tg_id", "created_at"),
+        Index("ix_content_posts_created_at", "created_at"),
     )
 
 
