@@ -1,7 +1,8 @@
 # mafia-chat-bot
 
 Каркас сервиса для чат-бота игры «Мафия»: FastAPI + PostgreSQL 16 + Alembic.
-Пока только инфраструктура — Telegram-бот и доменные таблицы появятся в следующих задачах.
+Срез A — доменное ядро: события, участники (игрок / гость / аноним), очередь
+публикаций. Бот и отправка в мессенджер — в следующих задачах.
 
 ## Что внутри
 
@@ -10,10 +11,17 @@
 | `docker-compose.yml` | сервисы `db` (postgres:16-alpine) и `api` (python:3.13-slim), healthcheck'и |
 | `Dockerfile`, `docker-entrypoint.sh` | сборка api, `alembic upgrade head` перед стартом uvicorn |
 | `app/main.py` | FastAPI-приложение, `GET /health` (проверяет БД) |
+| `app/api.py` | внутренний API `/api/*` (заголовок `X-Admin-Token`) |
+| `app/models.py` | доменные модели: targets, events, players, registrations, publications, outbox |
+| `app/services.py` | правила домена: регистрация, публикация, дебаунс outbox |
+| `app/render.py` | рендер текстов постов: `announce_text`, `players_text` (лимит 4000) |
+| `app/nicks.py` | канонизация ников в `nick_slug` |
+| `app/schemas.py` | pydantic-схемы запросов и ответов |
+| `app/security.py` | проверка `X-Admin-Token` против `ADMIN_API_TOKEN` |
 | `app/db.py` | async-движок SQLAlchemy 2 + asyncpg, `Base`, `check_db()` |
 | `app/config.py` | настройки из переменных окружения (pydantic-settings) |
-| `migrations/` | Alembic, одна пустая ревизия `0001_initial` |
-| `tests/` | pytest: `/health` при живой и при недоступной БД |
+| `migrations/` | Alembic: `0001_initial`, `0002_domain` |
+| `tests/` | pytest: health, API домена, ограничения схемы, рендер, ники |
 | `.github/workflows/ci.yml` | CI: ruff + alembic + pytest на postgres-сервисе |
 
 ## Быстрый старт
@@ -45,6 +53,63 @@ make revision m="add events"   # новая пустая ревизия
 См. `.env.example`. Реальный `.env` в git не попадает (`.gitignore`).
 `DATABASE_URL` собирается в compose из `POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB`
 и указывает на хост `db` внутри docker-сети.
+
+Внутренний API закрыт заголовком `X-Admin-Token`, значение сравнивается с `ADMIN_API_TOKEN`.
+Пустой `ADMIN_API_TOKEN` = API отвечает `503` (а не пускает всех). `SITE_TZ` задаёт часовой
+пояс площадки для текстов постов (по умолчанию `Europe/Moscow`).
+
+## Домен среза A
+
+Шесть таблиц (`0002_domain`):
+
+| Таблица | Назначение |
+| --- | --- |
+| `targets` | куда публикуем: канал/группа, `chat_id`, ветка форума, привязанный чат |
+| `events` | турнир или игровой день: формат, старт, место, ведущий, места, статус |
+| `players` | зарегистрированные (`tg_id`, `nick_slug`) и гости (`kind=guest`) |
+| `registrations` | участие в событии: игрок, гость или аноним («Аноним N»), отмена — статусом |
+| `publications` | какой пост (`announce` / `players`) куда создан, `message_id`, отпечаток текста |
+| `outbox` | очередь отправки: одна строка на пост, дебаунс через `available_at` |
+
+Ключевые ограничения: `UNIQUE(players.tg_id)`, `UNIQUE(players.nick_slug)`,
+`UNIQUE(registrations.event_id, player_id)`, `UNIQUE(registrations.event_id, anon_seq)`,
+`CHECK (is_anonymous = (player_id IS NULL))`, у анонима `display_snapshot = 'Аноним N'`.
+
+## Внутренний API
+
+Все роуты требуют `X-Admin-Token` (кроме `/health`).
+
+| Метод и путь | Что делает |
+| --- | --- |
+| `POST /api/targets`, `GET /api/targets` | цели публикации (нужны для `publish`) |
+| `POST /api/events` | создать событие (201); `starts_at` в будущем, `capacity > 0` |
+| `GET /api/events/{id}` | событие + строки публикаций |
+| `POST /api/events/{id}/publish` | `{target_id}`: publications + outbox на announce/players, статус `published` (202) |
+| `POST /api/events/{id}/registrations` | запись игрока/гостя/анонима (201, повторно — 200) |
+| `DELETE /api/events/{id}/registrations/{reg_id}` | отмена: статус `cancelled`, строка остаётся |
+| `GET /api/events/{id}/participants` | игроки → гости → анонимы + `total` |
+| `GET /api/outbox/pending?limit=20` | `pending` со сроком `available_at <= now()` |
+| `POST /api/outbox/{id}/done` | `{message_id?}`: статус `sent`, `message_id` пишется в publications |
+| `POST /api/outbox/{id}/fail` | `{error}`: статус `failed`, текст ошибки в `last_error` |
+
+Тело регистрации:
+
+```json
+{"player": {"tg_id": 123, "nick": "Вася"}, "kind": "registered"}
+{"player": {"name": "Гость Васи"}, "kind": "guest", "guest_of_tg_id": 123}
+{"player": {}, "kind": "anonymous"}
+```
+
+Повторная запись того же `tg_id` идемпотентна (200, без дубля). Ник канонизируется в
+`nick_slug` (NFKC, гомоглифы, цифровые замены, транслитерация), занятый slug → 409.
+Аноним получает следующий `anon_seq` в событии и подпись «Аноним N».
+
+Любая регистрация или отмена помечает пост «участники» грязным: upsert строки
+`outbox(event_id, target_id, 'players')` с `available_at = now() + 3 секунды`.
+Пять записей подряд дают одну `pending`-строку с актуальным текстом.
+
+Тексты постов рендерятся на сервере (`app/render.py`): `announce_text(event)` и
+`players_text(event, participants)`, лимит 4000 символов, при переполнении — «…и ещё N».
 
 ## Healthcheck
 

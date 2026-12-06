@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8080
     log_level: str = "info"
+    admin_api_token: str = ""
+    site_tz: str = "Europe/Moscow"
 
 
 settings = Settings()

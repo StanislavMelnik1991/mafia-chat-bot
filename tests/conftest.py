@@ -1,0 +1,147 @@
+"""Общие фикстуры тестов: админ-токен, HTTP-клиент, сессия, уборка данных."""
+
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app import models
+from app.config import settings
+from app.db import SessionLocal
+from app.main import app
+
+ADMIN_TOKEN = "pytest-admin-token"
+TITLE_PREFIX = "pytest-"
+TEST_TG_FLOOR = 700_000_000_000
+TEST_CHAT_CEILING = -1_000_000_000_000
+
+
+@pytest.fixture(autouse=True)
+def _admin_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Тесты не зависят от значения ADMIN_API_TOKEN в окружении."""
+    monkeypatch.setattr(settings, "admin_api_token", ADMIN_TOKEN)
+
+
+@pytest.fixture
+async def session() -> AsyncIterator[AsyncSession]:
+    async with SessionLocal() as db_session:
+        yield db_session
+
+
+@pytest.fixture
+async def client() -> AsyncIterator[httpx.AsyncClient]:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        headers={"X-Admin-Token": ADMIN_TOKEN},
+    ) as http_client:
+        yield http_client
+
+
+@pytest.fixture(autouse=True)
+async def _cleanup(session: AsyncSession) -> AsyncIterator[None]:
+    """Убирает всё, что тесты создали: события pytest-*, тестовые цели и игроков."""
+    yield
+    await session.rollback()
+    event_ids = list(
+        (
+            await session.execute(
+                select(models.Event.id).where(models.Event.title.like(f"{TITLE_PREFIX}%"))
+            )
+        ).scalars()
+    )
+    player_ids: list[int] = []
+    if event_ids:
+        player_ids = [
+            pid
+            for pid in (
+                await session.execute(
+                    select(models.Registration.player_id).where(
+                        models.Registration.event_id.in_(event_ids),
+                        models.Registration.player_id.is_not(None),
+                    )
+                )
+            ).scalars()
+            if pid is not None
+        ]
+        await session.execute(delete(models.Outbox).where(models.Outbox.event_id.in_(event_ids)))
+        await session.execute(
+            delete(models.Publication).where(models.Publication.event_id.in_(event_ids))
+        )
+        await session.execute(
+            delete(models.Registration).where(models.Registration.event_id.in_(event_ids))
+        )
+        await session.execute(delete(models.Event).where(models.Event.id.in_(event_ids)))
+    extra_players = list(
+        (
+            await session.execute(
+                select(models.Player.id).where(
+                    (models.Player.tg_id >= TEST_TG_FLOOR)
+                    | (models.Player.nick_slug.like("pytest%"))
+                )
+            )
+        ).scalars()
+    )
+    all_players = sorted(set(player_ids) | set(extra_players))
+    if all_players:
+        await session.execute(delete(models.Player).where(models.Player.id.in_(all_players)))
+    await session.execute(
+        delete(models.Target).where(models.Target.chat_id < TEST_CHAT_CEILING)
+    )
+    await session.commit()
+
+
+def unique_title() -> str:
+    return f"{TITLE_PREFIX}{uuid.uuid4().hex[:12]}"
+
+
+def unique_tg_id() -> int:
+    return TEST_TG_FLOOR + uuid.uuid4().int % 1_000_000_000
+
+
+def unique_chat_id() -> int:
+    return TEST_CHAT_CEILING - uuid.uuid4().int % 1_000_000_000
+
+
+async def create_event(client: httpx.AsyncClient, **overrides: Any) -> dict[str, Any]:
+    """Создаёт событие через API и возвращает его JSON."""
+    payload: dict[str, Any] = {
+        "title": unique_title(),
+        "kind": "game_day",
+        "format": "sport",
+        "starts_at": (datetime.now(UTC) + timedelta(days=3)).isoformat(),
+        "venue": "Клуб на Тестовой",
+        "host_name": "Ведущий",
+        "capacity": 12,
+    }
+    payload.update(overrides)
+    response = await client.post("/api/events", json=payload)
+    assert response.status_code == 201, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+async def create_target(client: httpx.AsyncClient, **overrides: Any) -> dict[str, Any]:
+    """Создаёт цель публикации через API."""
+    payload: dict[str, Any] = {
+        "chat_id": unique_chat_id(),
+        "type": "group",
+        "title": f"{TITLE_PREFIX}цель",
+    }
+    payload.update(overrides)
+    response = await client.post("/api/targets", json=payload)
+    assert response.status_code == 201, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+async def register(
+    client: httpx.AsyncClient, event_id: int, **payload: Any
+) -> httpx.Response:
+    return await client.post(f"/api/events/{event_id}/registrations", json=payload)

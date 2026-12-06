@@ -1,11 +1,13 @@
-"""FastAPI-приложение каркаса."""
+"""FastAPI-приложение: healthcheck и внутренний доменный API."""
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app import db
+from app.api import router
 
-app = FastAPI(title="mafia-chat-bot", version="0.1.0")
+app = FastAPI(title="mafia-chat-bot", version="0.2.0")
+app.include_router(router)
 
 
 @app.get("/health")

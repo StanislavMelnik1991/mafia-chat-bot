@@ -1,0 +1,263 @@
+"""Доменные модели среза A: цели, события, игроки, регистрации, публикации, outbox.
+
+Схема описана в миграции ``0002_domain``; здесь — те же таблицы для ORM.
+Ограничения (CHECK/UNIQUE) дублируются в БД, а не только в коде.
+"""
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db import Base
+
+TARGET_TYPES = ("channel", "group")
+EVENT_KINDS = ("tournament", "game_day")
+EVENT_FORMATS = ("sport", "semisport", "city")
+EVENT_STATUSES = ("draft", "published", "registration_closed", "done", "cancelled")
+PLAYER_KINDS = ("registered", "guest")
+PLAYER_STATUSES = ("provisional", "active")
+REGISTRATION_STATUSES = ("registered", "cancelled")
+REGISTRATION_SOURCES = ("bot_dm", "admin", "guest", "anonymous")
+PUBLICATION_KINDS = ("announce", "players")
+OUTBOX_STATUSES = ("pending", "sent", "failed")
+
+
+class Target(Base):
+    """Куда публикуем: канал или группа (+ ветка форума, привязанный чат)."""
+
+    __tablename__ = "targets"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    topic_id: Mapped[int | None] = mapped_column(BigInteger)
+    linked_chat_id: Mapped[int | None] = mapped_column(BigInteger)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    publications: Mapped[list["Publication"]] = relationship(back_populates="target")
+
+    __table_args__ = (
+        CheckConstraint("type IN ('channel', 'group')", name="ck_targets_type"),
+    )
+
+
+class Event(Base):
+    """Событие: турнир или игровой день."""
+
+    __tablename__ = "events"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    format: Mapped[str] = mapped_column(String(32), nullable=False)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    venue: Mapped[str | None] = mapped_column(String(255))
+    host_name: Mapped[str | None] = mapped_column(String(120))
+    capacity: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text("'draft'")
+    )
+    notes: Mapped[str | None] = mapped_column(String(2000))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    registrations: Mapped[list["Registration"]] = relationship(
+        back_populates="event", cascade="all, delete-orphan"
+    )
+    publications: Mapped[list["Publication"]] = relationship(back_populates="event")
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('tournament', 'game_day')", name="ck_events_kind"),
+        CheckConstraint(
+            "format IN ('sport', 'semisport', 'city')", name="ck_events_format"
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'published', 'registration_closed', 'done', 'cancelled')",
+            name="ck_events_status",
+        ),
+        CheckConstraint("capacity IS NULL OR capacity > 0", name="ck_events_capacity"),
+        Index("ix_events_starts_at", "starts_at"),
+    )
+
+
+class Player(Base):
+    """Игрок: зарегистрированный (tg_id + ник) или гость (kind=guest)."""
+
+    __tablename__ = "players"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    tg_id: Mapped[int | None] = mapped_column(BigInteger, unique=True)
+    kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'registered'")
+    )
+    nick_display: Mapped[str | None] = mapped_column(String(64))
+    nick_slug: Mapped[str | None] = mapped_column(String(64), unique=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'provisional'")
+    )
+    guest_of_player_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("players.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    guest_of: Mapped["Player | None"] = relationship(remote_side="Player.id")
+    registrations: Mapped[list["Registration"]] = relationship(back_populates="player")
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('registered', 'guest')", name="ck_players_kind"),
+        CheckConstraint(
+            "status IN ('provisional', 'active')", name="ck_players_status"
+        ),
+        CheckConstraint(
+            "kind <> 'guest' OR tg_id IS NULL", name="ck_players_guest_has_no_tg"
+        ),
+    )
+
+
+class Registration(Base):
+    """Строка участия: игрок, гость или аноним внутри события."""
+
+    __tablename__ = "registrations"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    event_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("events.id", ondelete="CASCADE"), nullable=False
+    )
+    player_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("players.id", ondelete="SET NULL")
+    )
+    is_anonymous: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    display_snapshot: Mapped[str | None] = mapped_column(String(64))
+    anon_seq: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'registered'")
+    )
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    seat_no: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    event: Mapped["Event"] = relationship(back_populates="registrations")
+    player: Mapped["Player | None"] = relationship(back_populates="registrations")
+
+    __table_args__ = (
+        CheckConstraint(
+            "is_anonymous = (player_id IS NULL)", name="ck_registrations_anonymous_player"
+        ),
+        CheckConstraint(
+            "status IN ('registered', 'cancelled')", name="ck_registrations_status"
+        ),
+        CheckConstraint(
+            "source IN ('bot_dm', 'admin', 'guest', 'anonymous')",
+            name="ck_registrations_source",
+        ),
+        CheckConstraint(
+            "NOT is_anonymous OR (anon_seq IS NOT NULL"
+            " AND display_snapshot = 'Аноним ' || anon_seq)",
+            name="ck_registrations_anon_label",
+        ),
+        CheckConstraint(
+            "is_anonymous OR (player_id IS NOT NULL AND anon_seq IS NULL)",
+            name="ck_registrations_player_or_anon",
+        ),
+        UniqueConstraint("event_id", "player_id", name="uq_registrations_event_player"),
+        UniqueConstraint("event_id", "anon_seq", name="uq_registrations_event_anon_seq"),
+        Index("ix_registrations_event_id", "event_id"),
+        Index("ix_registrations_event_created", "event_id", "created_at"),
+    )
+
+
+class Publication(Base):
+    """Пост события в конкретной цели: анонс или список участников."""
+
+    __tablename__ = "publications"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    event_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("events.id", ondelete="CASCADE"), nullable=False
+    )
+    target_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("targets.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
+    thread_id: Mapped[int | None] = mapped_column(BigInteger)
+    rendered_hash: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    event: Mapped["Event"] = relationship(back_populates="publications")
+    target: Mapped["Target"] = relationship(back_populates="publications")
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('announce', 'players')", name="ck_publications_kind"),
+        UniqueConstraint(
+            "event_id", "target_id", "kind", name="uq_publications_event_target_kind"
+        ),
+    )
+
+
+class Outbox(Base):
+    """Очередь отправки: одна строка на пост, дебаунс через available_at."""
+
+    __tablename__ = "outbox"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    event_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("events.id", ondelete="CASCADE")
+    )
+    target_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'pending'")
+    )
+    last_error: Mapped[str | None] = mapped_column(String(1000))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'sent', 'failed')", name="ck_outbox_status"
+        ),
+        UniqueConstraint("event_id", "target_id", "kind", name="uq_outbox_event_target_kind"),
+        Index("ix_outbox_pending", "status", "available_at"),
+    )

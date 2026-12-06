@@ -30,6 +30,8 @@ services:
       API_HOST: 0.0.0.0
       API_PORT: "8080"
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
+      SITE_TZ: ${SITE_TZ:-Europe/Moscow}
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     healthcheck:
