@@ -165,11 +165,15 @@ async def process_row(
         return
 
     if row.kind == "players":
+        # Пост один: в нём и шапка, и списки, поэтому кнопка записи живёт здесь.
+        bot_username = await username()
+        markup = join_markup(bot_username, row.event_id)
         if info.message_id is None:
             sent = await bot.send_message(
                 chat_id=row.chat_id,
                 text=text,
                 message_thread_id=info.thread_id,
+                reply_markup=markup,
                 disable_web_page_preview=True,
             )
             await api.outbox_done(row.id, sent.message_id)
@@ -189,6 +193,7 @@ async def process_row(
                 chat_id=row.chat_id,
                 message_id=message_id,
                 text=text,
+                reply_markup=markup,
                 disable_web_page_preview=True,
             )
             await api.outbox_done(row.id, message_id)
@@ -218,6 +223,7 @@ async def process_row(
             chat_id=row.chat_id,
             text=text,
             message_thread_id=info.thread_id,
+            reply_markup=markup,
             disable_web_page_preview=True,
         )
         try:

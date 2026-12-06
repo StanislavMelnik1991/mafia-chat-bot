@@ -1,4 +1,4 @@
-"""Обработчики лички: deep-link, запись игрока, гость, отмена."""
+"""Обработчики лички: deep-link, запись игрока, время прибытия, гость, отмена."""
 
 from __future__ import annotations
 
@@ -17,8 +17,13 @@ from bot.config import Settings
 from bot.texts import (
     ALREADY_REGISTERED,
     API_UNAVAILABLE,
+    ASK_GUEST,
+    ASK_GUEST_TIME,
+    ASK_MORE_GUESTS,
     ASK_NAME,
+    ASK_TIME,
     BAD_DEEP_LINK,
+    BAD_TIME,
     CANCEL_ASK_EVENT,
     CANCEL_DONE,
     CANCEL_FAILED,
@@ -30,9 +35,11 @@ from bot.texts import (
     NICK_TAKEN,
     REGISTER_FAILED,
     SKIP_DONE,
+    TIME_SAVED,
     display_user_name,
     event_text,
     looks_like_nick,
+    parse_arrival_time,
     seat_suffix,
 )
 
@@ -46,7 +53,9 @@ class Reg(StatesGroup):
     """Состояния диалога записи в личке."""
 
     waiting_name = State()
+    waiting_time = State()
     waiting_guest = State()
+    waiting_guest_time = State()
 
 
 def join_keyboard(event_id: int) -> InlineKeyboardMarkup:
@@ -158,7 +167,7 @@ async def on_join(callback: CallbackQuery, state: FSMContext, api: ApiClient) ->
 
 
 async def on_name(message: Message, state: FSMContext, api: ApiClient) -> None:
-    """Ответ на «как вас записать»: ник или имя, затем запись."""
+    """Ответ на «как вас записать»: ник или имя, затем вопрос о времени."""
     text = (message.text or "").strip()
     if not text:
         await message.answer(ASK_NAME)
@@ -188,13 +197,56 @@ async def on_name(message: Message, state: FSMContext, api: ApiClient) -> None:
         return
 
     name = str(reg.get("display") or text)
-    await state.set_state(Reg.waiting_guest)
+    await state.set_state(Reg.waiting_time)
     await state.update_data(event_id=event_id, reg_id=reg.get("id"))
-    await message.answer(f"Записал: {name}. С вами ещё кто-то? Пришлите имя гостя или /skip")
+    await message.answer(f"Записал: {name}.\n{ASK_TIME}")
+
+
+async def on_time(message: Message, state: FSMContext, api: ApiClient) -> None:
+    """Время прибытия игрока: необязательный шаг, дальше — вопрос о госте."""
+    text = (message.text or "").strip()
+    data = await state.get_data()
+    event_id = data.get("event_id")
+    if not isinstance(event_id, int):
+        await state.clear()
+        await message.answer(GREETING)
+        return
+
+    arrival = parse_arrival_time(text)
+    if arrival is None:
+        await message.answer(BAD_TIME)
+        return
+
+    reg_id = data.get("reg_id")
+    saved = arrival
+    if isinstance(reg_id, int):
+        try:
+            updated = await api.update_registration(
+                event_id, reg_id, arrival_time=arrival
+            )
+            saved = str(updated.get("arrival_time") or arrival)
+        except ApiError as exc:
+            await message.answer(API_UNAVAILABLE if exc.status_code >= 500 else BAD_TIME)
+            return
+
+    await state.set_state(Reg.waiting_guest)
+    await state.update_data(event_id=event_id, reg_id=reg_id)
+    await message.answer(f"{TIME_SAVED.format(time=saved)}\n{ASK_GUEST}")
+
+
+async def on_time_skip(message: Message, state: FSMContext) -> None:
+    """«/skip» на шаге времени: время не сохраняем, идём к вопросу о госте."""
+    data = await state.get_data()
+    if not isinstance(data.get("event_id"), int):
+        await state.clear()
+        await message.answer(GREETING)
+        return
+    await state.set_state(Reg.waiting_guest)
+    await message.answer(ASK_GUEST)
 
 
 async def on_guest(message: Message, state: FSMContext, api: ApiClient) -> None:
-    """Гость по имени; без имени гость не создаётся."""
+    """Гость по имени; без имени гость не создаётся. Затем — время гостя."""
     text = (message.text or "").strip()
     if not text:
         await message.answer(GUEST_EMPTY)
@@ -219,7 +271,52 @@ async def on_guest(message: Message, state: FSMContext, api: ApiClient) -> None:
         return
 
     name = str(reg.get("display") or text)
-    await message.answer(f"Записал гостя: {name}. Ещё кто-то? Пришлите имя или /skip")
+    await state.set_state(Reg.waiting_guest_time)
+    await state.update_data(event_id=event_id, guest_reg_id=reg.get("id"))
+    await message.answer(f"Записал гостя: {name}.\n{ASK_GUEST_TIME}")
+
+
+async def on_guest_time(message: Message, state: FSMContext, api: ApiClient) -> None:
+    """Время прибытия гостя: необязательный шаг, дальше — ещё гости."""
+    text = (message.text or "").strip()
+    data = await state.get_data()
+    event_id = data.get("event_id")
+    if not isinstance(event_id, int):
+        await state.clear()
+        await message.answer(GREETING)
+        return
+
+    arrival = parse_arrival_time(text)
+    if arrival is None:
+        await message.answer(BAD_TIME)
+        return
+
+    reg_id = data.get("guest_reg_id")
+    saved = arrival
+    if isinstance(reg_id, int):
+        try:
+            updated = await api.update_registration(
+                event_id, reg_id, arrival_time=arrival
+            )
+            saved = str(updated.get("arrival_time") or arrival)
+        except ApiError as exc:
+            await message.answer(API_UNAVAILABLE if exc.status_code >= 500 else BAD_TIME)
+            return
+
+    await state.set_state(Reg.waiting_guest)
+    await state.update_data(event_id=event_id)
+    await message.answer(f"{TIME_SAVED.format(time=saved)}\n{ASK_MORE_GUESTS}")
+
+
+async def on_guest_time_skip(message: Message, state: FSMContext) -> None:
+    """«/skip» на шаге времени гостя: без времени, спрашиваем про ещё гостей."""
+    data = await state.get_data()
+    if not isinstance(data.get("event_id"), int):
+        await state.clear()
+        await message.answer(GREETING)
+        return
+    await state.set_state(Reg.waiting_guest)
+    await message.answer(ASK_MORE_GUESTS)
 
 
 async def on_skip(message: Message, state: FSMContext) -> None:
@@ -291,10 +388,14 @@ def build_router() -> Router:
     router = Router(name="public")
     router.message.register(on_start, CommandStart())
     router.callback_query.register(on_join, F.data.startswith("join:"))
+    router.message.register(on_time_skip, Reg.waiting_time, Command("skip"))
+    router.message.register(on_guest_time_skip, Reg.waiting_guest_time, Command("skip"))
     router.message.register(on_skip, Command("skip"))
     router.message.register(on_cancel, Command("cancel"))
     router.message.register(on_cannot_come, F.text.lower().in_(CANCEL_WORDS))
     router.message.register(on_name, Reg.waiting_name, F.text)
+    router.message.register(on_time, Reg.waiting_time, F.text)
     router.message.register(on_guest, Reg.waiting_guest, F.text)
+    router.message.register(on_guest_time, Reg.waiting_guest_time, F.text)
     router.message.register(on_other, F.text)
     return router

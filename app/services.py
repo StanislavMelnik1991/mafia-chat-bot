@@ -8,18 +8,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import models
 from app.nicks import clean_nick, nick_slug
-from app.render import Participant, announce_text, players_text, render_hash
+from app.render import Participant, players_text, render_hash
 from app.schemas import EventCreate, RegistrationIn
 
 # Окно склейки поста «участники». Поллер бота просыпается раз в 1 с, поэтому
 # задержка «регистрация → правка поста» укладывается в 3 с (было 3 с + 2 с = до 5 с).
 PLAYERS_DEBOUNCE_SECONDS = 1.5
+
+# Гость без имени в посте выглядит как «+1», а не «Гость <хозяин>».
+GUEST_LABEL = "+1"
 
 
 class DomainError(Exception):
@@ -38,12 +41,16 @@ class DomainError(Exception):
 
 def display_name(reg: models.Registration, player: models.Player | None) -> str:
     """Имя для поста и API: снимок регистрации, иначе ник, иначе техническая подпись."""
+    if reg.is_anonymous:
+        return reg.display_snapshot or f"Аноним {reg.anon_seq}"
+    if player is not None and player.kind == "guest" and not (
+        reg.display_snapshot or player.nick_display
+    ):
+        return GUEST_LABEL
     if reg.display_snapshot:
         return reg.display_snapshot
     if player is not None and player.nick_display:
         return player.nick_display
-    if reg.is_anonymous:
-        return f"Аноним {reg.anon_seq}"
     if player is not None:
         return f"Игрок {player.id}"
     return "Без имени"
@@ -59,18 +66,25 @@ def registration_kind(reg: models.Registration, player: models.Player | None) ->
 
 
 def participant(reg: models.Registration, player: models.Player | None) -> Participant:
-    return Participant(display_name=display_name(reg, player), kind=registration_kind(reg, player))
+    kind = registration_kind(reg, player)
+    if kind == "guest":
+        # Гостю в посте нужен только явный человекопонятный ник: «+1 (Имя)».
+        name = reg.display_snapshot or (player.nick_display if player is not None else None)
+        display = name or ""
+    else:
+        display = display_name(reg, player)
+    return Participant(
+        display_name=display,
+        kind=kind,
+        arrival_time=reg.arrival_time,
+        table_no=reg.table_no or 1,
+    )
 
 
 async def participants_rows(
     session: AsyncSession, event_id: int
 ) -> list[tuple[models.Registration, models.Player | None]]:
-    """Активные регистрации: сначала игроки, затем гости, затем анонимы."""
-    rank = case(
-        (models.Registration.is_anonymous.is_(True), 2),
-        (models.Player.kind == "guest", 1),
-        else_=0,
-    )
+    """Активные регистрации в порядке заявок: стол, затем время создания."""
     stmt = (
         select(models.Registration, models.Player)
         .outerjoin(models.Player, models.Registration.player_id == models.Player.id)
@@ -78,7 +92,11 @@ async def participants_rows(
             models.Registration.event_id == event_id,
             models.Registration.status == "registered",
         )
-        .order_by(rank, models.Registration.created_at, models.Registration.id)
+        .order_by(
+            models.Registration.table_no,
+            models.Registration.created_at,
+            models.Registration.id,
+        )
     )
     rows = (await session.execute(stmt)).all()
     return [(reg, player) for reg, player in rows]
@@ -101,6 +119,8 @@ async def participants_view(session: AsyncSession, event_id: int) -> list[dict[s
                 "status": reg.status,
                 "source": reg.source,
                 "seat_no": reg.seat_no,
+                "table_no": reg.table_no or 1,
+                "arrival_time": reg.arrival_time,
                 "created_at": reg.created_at,
             }
         )
@@ -125,9 +145,13 @@ async def create_event(session: AsyncSession, data: EventCreate) -> models.Event
         kind=data.kind,
         format=data.format,
         starts_at=data.starts_at,
+        ends_at=data.ends_at,
         venue=data.venue,
         host_name=data.host_name,
         capacity=data.capacity,
+        tables_count=data.tables_count,
+        table_capacities=data.table_capacities,
+        cta_text=data.cta_text,
         notes=data.notes,
         status="draft",
     )
@@ -152,81 +176,86 @@ async def publications_of(session: AsyncSession, event_id: int) -> list[models.P
     return list((await session.execute(stmt)).scalars().all())
 
 
+async def render_players_post(session: AsyncSession, event: models.Event) -> str:
+    """Текст единственного поста события: шапка + столы + призыв."""
+    rows = await participants_rows(session, event.id)
+    return players_text(event, [participant(reg, player) for reg, player in rows])
+
+
 async def publish_event(
     session: AsyncSession, event: models.Event, target_id: int
 ) -> tuple[list[models.Publication], list[models.Outbox]]:
-    """Ставит в очередь анонс и список участников; повторный вызов не плодит строк."""
+    """Ставит в очередь пост события; повторный вызов не плодит строк.
+
+    Отдельного анонса больше нет: шапка живёт внутри того же поста, который
+    правится по мере записи (kind=players).
+    """
     target = await get_target(session, target_id)
     if not target.is_active:
         raise DomainError(409, f"цель {target_id} неактивна")
 
-    rows = await participants_rows(session, event.id)
-    texts = {
-        "announce": announce_text(event),
-        "players": players_text(event, [participant(reg, player) for reg, player in rows]),
-    }
+    kind = "players"
+    body = await render_players_post(session, event)
+    digest = render_hash(body)
 
-    publications: list[models.Publication] = []
-    outbox_rows: list[models.Outbox] = []
-    for kind, body in texts.items():
-        digest = render_hash(body)
-        pub_stmt = (
-            pg_insert(models.Publication)
-            .values(
-                event_id=event.id,
-                target_id=target.id,
-                kind=kind,
-                thread_id=target.topic_id,
-                rendered_hash=digest,
-                updated_at=func.clock_timestamp(),
-            )
-            .on_conflict_do_update(
-                constraint="uq_publications_event_target_kind",
-                set_={
-                    "thread_id": target.topic_id,
-                    "rendered_hash": digest,
-                    "updated_at": func.clock_timestamp(),
-                },
-            )
-            .returning(models.Publication)
+    pub_stmt = (
+        pg_insert(models.Publication)
+        .values(
+            event_id=event.id,
+            target_id=target.id,
+            kind=kind,
+            thread_id=target.topic_id,
+            rendered_hash=digest,
+            updated_at=func.clock_timestamp(),
         )
-        publications.append((await session.execute(pub_stmt)).scalars().one())
+        .on_conflict_do_update(
+            constraint="uq_publications_event_target_kind",
+            set_={
+                "thread_id": target.topic_id,
+                "rendered_hash": digest,
+                "updated_at": func.clock_timestamp(),
+            },
+        )
+        .returning(models.Publication)
+    )
+    publication = (await session.execute(pub_stmt)).scalars().one()
 
-        payload = {"text": body, "kind": kind, "target_id": target.id}
-        out_stmt = (
-            pg_insert(models.Outbox)
-            .values(
-                event_id=event.id,
-                target_id=target.id,
-                chat_id=target.chat_id,
-                kind=kind,
-                payload=payload,
-                available_at=func.clock_timestamp(),
-                status="pending",
-                attempts=0,
-            )
-            .on_conflict_do_update(
-                constraint="uq_outbox_event_target_kind",
-                set_={
-                    "chat_id": target.chat_id,
-                    "payload": payload,
-                    "available_at": func.clock_timestamp(),
-                    "status": "pending",
-                    "last_error": None,
-                },
-            )
-            .returning(models.Outbox)
+    payload = {"text": body, "kind": kind, "target_id": target.id}
+    out_stmt = (
+        pg_insert(models.Outbox)
+        .values(
+            event_id=event.id,
+            target_id=target.id,
+            chat_id=target.chat_id,
+            kind=kind,
+            payload=payload,
+            available_at=func.clock_timestamp(),
+            status="pending",
+            attempts=0,
         )
-        outbox_rows.append((await session.execute(out_stmt)).scalars().one())
+        .on_conflict_do_update(
+            constraint="uq_outbox_event_target_kind",
+            set_={
+                "chat_id": target.chat_id,
+                "payload": payload,
+                "available_at": func.clock_timestamp(),
+                "status": "pending",
+                "attempts": 0,
+                "last_error": None,
+            },
+        )
+        .returning(models.Outbox)
+    )
+    outbox_row = (await session.execute(out_stmt)).scalars().one()
 
     event.status = "published"
     event.updated_at = func.clock_timestamp()
     await session.flush()
-    return publications, outbox_rows
+    return [publication], [outbox_row]
 
 
 async def touch_players_post(session: AsyncSession, event_id: int) -> int:
-    """Помечает пост «участники» грязным: upsert outbox с дебаунсом 1.5 секунды.
+    """Помечает пост события грязным: upsert outbox с дебаунсом 1.5 секунды.
 
     Возвращает число целей, которым назначена переотправка. Повторные вызовы
     обновляют ту же строку (event_id, target_id, 'players'), а не создают новую.
@@ -245,8 +274,7 @@ async def touch_players_post(session: AsyncSession, event_id: int) -> int:
         return 0
 
     event = await get_event(session, event_id)
-    rows = await participants_rows(session, event_id)
-    body = players_text(event, [participant(reg, player) for reg, player in rows])
+    body = await render_players_post(session, event)
     digest = render_hash(body)
     debounce = func.clock_timestamp() + func.make_interval(
         0, 0, 0, 0, 0, 0, PLAYERS_DEBOUNCE_SECONDS
@@ -297,6 +325,13 @@ async def touch_players_post(session: AsyncSession, event_id: int) -> int:
 # --------------------------------------------------------------------------- #
 # Регистрации
 # --------------------------------------------------------------------------- #
+
+
+def _check_table(event: models.Event, table_no: int) -> int:
+    tables = int(event.tables_count or 1)
+    if not 1 <= table_no <= tables:
+        raise DomainError(422, f"стол должен быть от 1 до {tables}")
+    return table_no
 
 
 async def _next_anon_seq(session: AsyncSession, event_id: int) -> int:
@@ -381,7 +416,10 @@ async def _find_or_create_player(
 async def _create_guest(
     session: AsyncSession, event: models.Event, data: RegistrationIn
 ) -> models.Registration:
-    """Гость: отдельная сущность players(kind=guest), без tg_id и без slug."""
+    """Гость: отдельная сущность players(kind=guest), без tg_id и без slug.
+
+    Имя необязательно: без него гость в посте показывается как «+1».
+    """
     host: models.Player | None = None
     if data.guest_of_tg_id is not None:
         host = await session.scalar(
@@ -392,29 +430,11 @@ async def _create_guest(
 
     nick_raw = data.player.nick or data.player.name
     nick = clean_nick(nick_raw) if nick_raw else None
-    if nick is not None:
-        shown = nick
-    elif host is not None:
-        base = host.nick_display or f"Игрок {host.id}"
-        already = await session.scalar(
-            select(func.count())
-            .select_from(models.Registration)
-            .join(models.Player, models.Registration.player_id == models.Player.id)
-            .where(
-                models.Registration.event_id == event.id,
-                models.Player.kind == "guest",
-                models.Player.guest_of_player_id == host.id,
-            )
-        )
-        seq = int(already or 0) + 1
-        shown = f"Гость {base}" if seq == 1 else f"Гость {base} {seq}"
-    else:
-        shown = "Гость"
 
     player = models.Player(
         kind="guest",
         tg_id=None,
-        nick_display=shown,
+        nick_display=nick,
         nick_slug=None,
         guest_of_player_id=host.id if host is not None else None,
     )
@@ -425,9 +445,11 @@ async def _create_guest(
         event_id=event.id,
         player_id=player.id,
         is_anonymous=False,
-        display_snapshot=shown,
+        display_snapshot=nick,
         source=data.source or "guest",
         status="registered",
+        table_no=_check_table(event, data.table_no),
+        arrival_time=data.arrival_time,
     )
     session.add(reg)
     await session.flush()
@@ -447,6 +469,9 @@ async def create_anonymous(
         anon_seq=seq,
         source=data.source or "anonymous",
         status="registered",
+        table_no=_check_table(event, data.table_no),
+        # Время прибытия у анонима не спрашивают: строка остаётся без отметки.
+        arrival_time=None,
     )
     session.add(reg)
     await session.flush()
@@ -474,11 +499,16 @@ async def register(
             models.Registration.player_id == player.id,
         )
     )
+    table_no = _check_table(event, data.table_no)
     if reg is not None:
         reg.status = "registered"
         # Ник мог смениться (явный выбор в боте) — пост должен показывать актуальный.
         if player.nick_display and reg.display_snapshot != player.nick_display:
             reg.display_snapshot = player.nick_display
+        if reg.table_no != table_no:
+            reg.table_no = table_no
+        if data.arrival_time is not None:
+            reg.arrival_time = data.arrival_time
         await touch_players_post(session, event.id)
         return reg, False
 
@@ -489,6 +519,8 @@ async def register(
         display_snapshot=player.nick_display,
         source=data.source or "admin",
         status="registered",
+        table_no=table_no,
+        arrival_time=data.arrival_time,
     )
     session.add(reg)
     await session.flush()
@@ -496,10 +528,9 @@ async def register(
     return reg, True
 
 
-async def cancel_registration(
+async def registration_of(
     session: AsyncSession, event: models.Event, registration_id: int
 ) -> models.Registration:
-    """Отмена — смена статуса, а не удаление: история участия остаётся."""
     reg = await session.scalar(
         select(models.Registration).where(
             models.Registration.id == registration_id,
@@ -508,6 +539,35 @@ async def cancel_registration(
     )
     if reg is None:
         raise DomainError(404, f"регистрация {registration_id} не найдена")
+    return reg
+
+
+async def update_registration(
+    session: AsyncSession,
+    event: models.Event,
+    registration_id: int,
+    *,
+    table_no: int | None,
+    arrival_time: str | None,
+) -> models.Registration:
+    """Уточняет стол и время прибытия уже созданной регистрации (шаг бота)."""
+    reg = await registration_of(session, event, registration_id)
+    if reg.status != "registered":
+        raise DomainError(409, "регистрация отменена")
+    if table_no is not None:
+        reg.table_no = _check_table(event, table_no)
+    if arrival_time is not None:
+        reg.arrival_time = arrival_time
+    await session.flush()
+    await touch_players_post(session, event.id)
+    return reg
+
+
+async def cancel_registration(
+    session: AsyncSession, event: models.Event, registration_id: int
+) -> models.Registration:
+    """Отмена — смена статуса, а не удаление: история участия остаётся."""
+    reg = await registration_of(session, event, registration_id)
     if reg.status != "cancelled":
         reg.status = "cancelled"
         await session.flush()

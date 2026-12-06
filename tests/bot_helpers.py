@@ -55,9 +55,13 @@ def event_json(event_id: int = 7, **overrides: Any) -> dict[str, Any]:
         "kind": "game_day",
         "format": "sport",
         "starts_at": "2026-12-07T19:00:00+03:00",
+        "ends_at": None,
         "venue": "Клуб на Тестовой",
         "host_name": "Ведущий",
         "capacity": 12,
+        "tables_count": 1,
+        "table_capacities": None,
+        "cta_text": None,
         "status": "published",
         "notes": None,
         "participants": [],
@@ -79,6 +83,8 @@ def registration_json(reg_id: int = 42, display: str = "Волк", **overrides: 
         "status": "registered",
         "source": "bot_dm",
         "seat_no": None,
+        "table_no": 1,
+        "arrival_time": None,
         "created_at": "2026-12-06T10:00:00+00:00",
     }
     payload.update(overrides)

@@ -10,13 +10,18 @@
 
 **Умеет**
 
-* создавать событие через внутренний API: название, дата/время в часовом поясе
-  площадки, формат (`sport`/`semisport`/`city`), место, ведущий, число мест;
+* создавать событие через внутренний API: дата/время (начало и конец) в часовом
+  поясе площадки, формат (`sport`/`semisport`/`city`), ведущие, число столов
+  (`tables_count`) и размер стола (`capacity`), призыв (`cta_text`);
 * публиковать событие в канал одной командой `POST /api/events/{id}/publish`:
-  пост-анонс с кнопкой «Записаться» (deep-link `https://t.me/<бот>?start=e_<id>`)
-  и отдельный пост «участники»;
+  один пост в стиле клуба — шапка (дата, время, формат, ведущие), нумерованные
+  списки столов с пустыми местами, призыв и кнопка «Записаться»
+  (deep-link `https://t.me/<бот>?start=e_<id>`); отдельного анонса больше нет;
 * записывать трёх типов участников: зарегистрированный игрок (`tg_id`),
-  гость (`guest_of_tg_id` пригласившего) и аноним («Аноним N», без профиля);
+  гость (`guest_of_tg_id` пригласившего, в посте `+1` / `+1 (Имя)`) и аноним
+  («Аноним N», без профиля);
+* хранить номер стола (`table_no`) и время прибытия (`arrival_time`, `HH:MM`):
+  в посте строка выглядит как `8. Мелисса 19:30`;
 * идемпотентно повторять запись того же `tg_id` (`200`, без дубля), отменять
   запись статусом `cancelled` (история остаётся);
 * обновлять пост «участники» после каждой записи/отмены: окно склейки 1.5 с,
@@ -57,13 +62,13 @@
 | `app/api.py` | внутренний API `/api/*` (заголовок `X-Admin-Token`) |
 | `app/models.py` | доменные модели: targets, events, players, registrations, publications, outbox |
 | `app/services.py` | правила домена: регистрация, публикация, дебаунс outbox |
-| `app/render.py` | рендер текстов постов: `announce_text`, `players_text` (лимит 4000) |
+| `app/render.py` | рендер поста клуба: `players_text` — шапка, столы, призыв (лимит 4000) |
 | `app/nicks.py` | канонизация ников в `nick_slug` |
 | `app/schemas.py` | pydantic-схемы запросов и ответов |
 | `app/security.py` | проверка `X-Admin-Token` против `ADMIN_API_TOKEN` |
 | `app/db.py` | async-движок SQLAlchemy 2 + asyncpg, `Base`, `check_db()` |
 | `app/config.py` | настройки из переменных окружения (pydantic-settings) |
-| `migrations/` | Alembic: `0001_initial`, `0002_domain` |
+| `migrations/` | Alembic: `0001_initial`, `0002_domain`, `0003_club_style` |
 | `bot/` | публичный бот: aiogram 3, httpx-клиент API, outbox-поллер (`python -m bot`) |
 | `tests/` | pytest: health, API домена, ограничения схемы, рендер, ники, бот на respx-моках |
 | `docs/runbook.md` | операционка: поднять, создать событие, очередь, откат, 401/403 Telegram |
@@ -110,10 +115,10 @@ make revision m="add events"   # новая пустая ревизия
 | Таблица | Назначение |
 | --- | --- |
 | `targets` | куда публикуем: канал/группа, `chat_id`, ветка форума, привязанный чат |
-| `events` | турнир или игровой день: формат, старт, место, ведущий, места, статус |
+| `events` | турнир или игровой день: формат, старт/конец, ведущие, столы (`tables_count`, `capacity`), призыв, статус |
 | `players` | зарегистрированные (`tg_id`, `nick_slug`) и гости (`kind=guest`) |
-| `registrations` | участие в событии: игрок, гость или аноним («Аноним N»), отмена — статусом |
-| `publications` | какой пост (`announce` / `players`) куда создан, `message_id`, отпечаток текста |
+| `registrations` | участие в событии: игрок, гость или аноним («Аноним N»), `table_no`, `arrival_time`, отмена — статусом |
+| `publications` | какой пост (`players`) куда создан, `message_id`, отпечаток текста |
 | `outbox` | очередь отправки: одна строка на пост, дебаунс через `available_at` |
 
 Ключевые ограничения: `UNIQUE(players.tg_id)`, `UNIQUE(players.nick_slug)`,
@@ -127,12 +132,13 @@ make revision m="add events"   # новая пустая ревизия
 | Метод и путь | Что делает |
 | --- | --- |
 | `POST /api/targets`, `GET /api/targets` | цели публикации (нужны для `publish`) |
-| `POST /api/events` | создать событие (201); `starts_at` в будущем, `capacity > 0` |
+| `POST /api/events` | создать событие (201); `starts_at` в будущем, `capacity > 0`, `tables_count >= 1`, `table_capacities` = длина `tables_count` |
 | `GET /api/events/{id}` | событие + строки публикаций |
-| `POST /api/events/{id}/publish` | `{target_id}`: publications + outbox на announce/players, статус `published` (202) |
-| `POST /api/events/{id}/registrations` | запись игрока/гостя/анонима (201, повторно — 200) |
+| `POST /api/events/{id}/publish` | `{target_id}`: одна публикация `players` + outbox, статус `published` (202) |
+| `POST /api/events/{id}/registrations` | запись игрока/гостя/анонима с `table_no` и `arrival_time` (201, повторно — 200) |
+| `PATCH /api/events/{id}/registrations/{reg_id}` | уточнить `table_no` / `arrival_time` (шаг «во сколько будете?») |
 | `DELETE /api/events/{id}/registrations/{reg_id}` | отмена: статус `cancelled`, строка остаётся |
-| `GET /api/events/{id}/participants` | игроки → гости → анонимы + `total` |
+| `GET /api/events/{id}/participants` | участники в порядке заявок (стол, затем `created_at`) + `total` |
 | `GET /api/outbox/pending?limit=20` | `pending` со сроком `available_at <= now()` |
 | `POST /api/outbox/{id}/done` | `{message_id?}`: статус `sent`, `message_id` пишется в publications |
 | `POST /api/outbox/{id}/fail` | `{error}`: статус `failed`, текст ошибки в `last_error` |
@@ -140,8 +146,8 @@ make revision m="add events"   # новая пустая ревизия
 Тело регистрации:
 
 ```json
-{"player": {"tg_id": 123, "nick": "Вася"}, "kind": "registered"}
-{"player": {"name": "Гость Васи"}, "kind": "guest", "guest_of_tg_id": 123}
+{"player": {"tg_id": 123, "nick": "Вася"}, "kind": "registered", "arrival_time": "19:30"}
+{"player": {"name": "Гость Васи"}, "kind": "guest", "guest_of_tg_id": 123, "table_no": 2}
 {"player": {}, "kind": "anonymous"}
 ```
 
@@ -155,8 +161,11 @@ make revision m="add events"   # новая пустая ревизия
 «регистрация → правка поста» не превышает 3 с (проверено E2E: 1.8–2.4 с).
 Пять записей подряд дают одну `pending`-строку с актуальным текстом.
 
-Тексты постов рендерятся на сервере (`app/render.py`): `announce_text(event)` и
-`players_text(event, participants)`, лимит 4000 символов, при переполнении — «…и ещё N».
+Тексты постов рендерятся на сервере (`app/render.py`): `players_text(event, participants)`
+собирает один пост — шапку (`12.12, суббота` / `18:30-23:30` / `Полуспорт` /
+`Ведущие: …`), нумерованные списки столов с пустыми местами и призыв из
+`events.cta_text`. Лимит 4000 символов, при переполнении — «…и ещё N».
+Эталон стиля — `tests/fixtures/club_style.txt`, golden-тест сравнивает рендер с ним.
 
 ## Бот (срез A)
 
@@ -168,14 +177,15 @@ make revision m="add events"   # новая пустая ревизия
   события с кнопкой «Записаться»;
 * кнопка «Записаться»: известного по `tg_id` игрока API возвращает идемпотентно
   (200) — бот отвечает «Вы уже записаны, место N»; нового спрашивает ник или имя
-  и записывает; затем предлагает добавить гостя (`kind=guest`, `guest_of_tg_id`)
-  или `/skip`;
+  и записывает; затем «Во сколько будете? Пришлите время или /skip» (PATCH
+  `arrival_time`), затем предлагает добавить гостя (`kind=guest`, `guest_of_tg_id`)
+  и спрашивает время гостя тем же вопросом;
 * «Не смогу» / `/cancel` — отмена регистрации через `DELETE`;
-* outbox-цикл раз в 1 с: `announce` → `sendMessage` с URL-кнопкой deep-link,
-  `players` → правка `editMessageText` (если сообщение известно), при
-  «message is not modified» — успех, при «not found / can't be edited» — новое
-  сообщение со старым удалением; иначе `POST /api/outbox/{id}/fail`.
-  Текст поста и `message_id` берутся из API, БД бот не читает.
+* outbox-цикл раз в 1 с: `players` → `sendMessage`/`editMessageText` с URL-кнопкой
+  deep-link, при «message is not modified» — успех, при «not found / can't be
+  edited» — новое сообщение со старым удалением; иначе
+  `POST /api/outbox/{id}/fail`. Текст поста и `message_id` берутся из API,
+  БД бот не читает.
 
 Тесты бота (`tests/test_bot_*.py`) работают на respx-моках Telegram Bot API и
 внутреннего API; `python -m bot` не печатает токены в лог.

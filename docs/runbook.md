@@ -38,7 +38,7 @@ docker compose up -d
 ## 2. Логи и состояние
 
 ```bash
-docker compose logs -f --tail=100 bot     # outbox: announce/players/ошибки
+docker compose logs -f --tail=100 bot     # outbox: players/ошибки
 docker compose logs -f --tail=100 api     # uvicorn, ошибки 4xx/5xx
 docker compose ps                          # статус и healthcheck
 docker inspect -f 'restarts={{.RestartCount}} started={{.State.StartedAt}}' mafia-bot-1
@@ -47,7 +47,7 @@ docker compose exec -T bot python -c 'import pathlib,time; p=pathlib.Path("/tmp/
 
 Полезные строки в логах бота:
 
-* `outbox: announce отправлен ... message_id=N` — пост создан;
+* `outbox: players отправлен ... message_id=N` — пост создан;
 * `outbox: players обновлён ... message_id=N` — правка прошла;
 * `outbox: players без изменений ...` — Telegram ответил «message is not modified»
   (это успех, см. §8);
@@ -73,17 +73,35 @@ curl -sS -X POST http://127.0.0.1:8080/api/targets "${H[@]}" \
 
 ## 5. Создать событие
 
-`starts_at` — с часовым поясом, строго в будущем; `format` ∈ sport|semisport|city;
-`kind` ∈ tournament|game_day. Время в постах печатается в `SITE_TZ` (по умолчанию
-Europe/Moscow).
+`starts_at` — с часовым поясом, строго в будущем; `ends_at` — конец (в посте
+печатается `18:30-23:30`); `format` ∈ sport|semisport|city; `kind` ∈
+tournament|game_day; `tables_count` — число столов, `capacity` — размер стола,
+`cta_text` — призыв в конце поста. Время в постах печатается в `SITE_TZ` (по
+умолчанию Europe/Moscow).
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/api/events "${H[@]}" -d '{
   "title":"Тестовый игровой день","kind":"game_day","format":"semisport",
-  "starts_at":"2026-12-12T18:30:00+03:00",
-  "venue":"Тестовая площадка","host_name":"Тест","capacity":10
+  "starts_at":"2026-12-12T18:30:00+03:00","ends_at":"2026-12-12T23:30:00+03:00",
+  "venue":"Тестовая площадка","host_name":"Шахматист, Мемолог",
+  "tables_count":2,"capacity":10
 }'
 # 201 {"id":138,...,"status":"draft"}
+```
+
+## 5a. Записать участника (и время прибытия)
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/events/138/registrations "${H[@]}" \
+  -d '{"player":{"tg_id":8000000001,"nick":"Мелисса"},"arrival_time":"19:30","table_no":1}'
+# 201 {"id":...,"table_no":1,"arrival_time":"19:30"}
+```
+
+Шаг бота «во сколько будете?» уточняет уже созданную запись:
+
+```bash
+curl -sS -X PATCH http://127.0.0.1:8080/api/events/138/registrations/356 "${H[@]}" \
+  -d '{"arrival_time":"20:00"}'
 ```
 
 ## 6. Опубликовать и получить ссылку
@@ -95,8 +113,8 @@ curl -sS -X POST http://127.0.0.1:8080/api/events/138/publish "${H[@]}" \
 sleep 3
 curl -sS http://127.0.0.1:8080/api/events/138 "${H[@]}" \
   | jq '{id,status,posts:[.publications[]|{kind,message_id}]}'
-# announce message_id=5, players message_id=6
-# ссылка: https://t.me/drani4ak_test_chennel/5
+# players message_id=8
+# ссылка: https://t.me/drani4ak_test_chennel/8
 ```
 
 Повторный `publish` не плодит посты: `publications`/`outbox` обновляются по
@@ -208,8 +226,8 @@ curl -sS "https://api.telegram.org/bot$TOKEN/getChatMember?chat_id=@drani4ak_tes
 
 Когда это симптом проблемы:
 
-* в логе повторяется для `announce` — кто-то повторно публикует то же событие;
-  проверьте, что нет второго воркера/дубля контейнера бота;
+* в логе повторяется для `players` после повторного `publish` — кто-то публикует
+  то же событие ещё раз; проверьте, что нет второго воркера/дубля контейнера бота;
 * для `players` при ожидаемом изменении — значит текст в БД не изменился:
   смотрите `payload->>'text'` строки outbox и `rendered_hash` публикации.
 
@@ -265,12 +283,12 @@ docker compose exec -T api ruff check .
 ## 15. Ручная проверка deep-link (владелец, из лички)
 
 1. Открыть `https://t.me/public_mafia_bot?start=e_138` (или кнопку «Записаться»
-   под анонсом) — бот показывает карточку события и кнопку «Записаться».
+   под постом) — бот показывает карточку события и кнопку «Записаться».
 2. Нажать «Записаться» — бот спрашивает, как записать (ник).
-3. Ответить ником — бот пишет «Записал: <ник>. С вами ещё кто-то?».
-4. `/skip` — диалог закрыт.
-5. В посте «участники» появляется новая строка (в течение ≤3 с), в анонсе —
-   кнопка ведёт в личку бота.
+3. Ответить ником — бот пишет «Записал: <ник>.» и спрашивает «Во сколько будете?».
+4. Прислать `19:30` или `/skip` — бот спрашивает про гостя; `/skip` — диалог закрыт.
+5. В посте события появляется новая строка (в течение ≤3 с), кнопка «Записаться»
+   в посте ведёт в личку бота.
 6. Повторный клик «Записаться» → «Вы уже записаны, место N» (без дубля).
 
 ## 16. Ограничения среза A

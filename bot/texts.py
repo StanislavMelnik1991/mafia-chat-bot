@@ -7,11 +7,19 @@ from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
-KIND_LABELS = {"tournament": "турнир", "game_day": "игровой день"}
-FORMAT_LABELS = {"sport": "спорт", "semisport": "полу-спорт", "city": "город"}
+WEEKDAYS = (
+    "понедельник",
+    "вторник",
+    "среда",
+    "четверг",
+    "пятница",
+    "суббота",
+    "воскресенье",
+)
+FORMAT_LABELS = {"sport": "Спорт", "semisport": "Полуспорт", "city": "Городская"}
 
 NICK_RE = re.compile(r"^@?[A-Za-zА-Яа-яЁё0-9_.-]{2,32}$")
+TIME_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3])[:.](\d{2})(?!\d)")
 
 GREETING = (
     "Привет! Это бот клуба: здесь можно записаться на игру и привести гостя. "
@@ -24,6 +32,12 @@ ALREADY_REGISTERED = "Вы уже записаны{seat}."
 ASK_NAME = "Как вас записать? Пришлите игровой ник или имя"
 NICK_TAKEN = "Этот ник уже занят. Пришлите другой игровой ник или имя."
 REGISTER_FAILED = "Не получилось записать. Пришлите ник или имя ещё раз."
+ASK_TIME = "Во сколько будете? Пришлите время или /skip"
+BAD_TIME = "Не понял время. Пришлите в формате 19:30 или /skip"
+ASK_GUEST = "С вами ещё кто-то? Пришлите имя гостя или /skip"
+ASK_GUEST_TIME = "Во сколько будет гость? Пришлите время или /skip"
+ASK_MORE_GUESTS = "Ещё кто-то? Пришлите имя или /skip"
+TIME_SAVED = "Записал время: {time}."
 GUEST_EMPTY = "Гость без имени не создаётся. Пришлите имя гостя или /skip."
 GUEST_FAILED = "Не получилось записать гостя. Пришлите имя ещё раз или /skip."
 SKIP_DONE = "Хорошо, больше никого не добавляю."
@@ -48,34 +62,59 @@ def parse_datetime(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+def _zone(tz: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz)
+    except Exception:
+        return ZoneInfo("UTC")
+
+
 def fmt_when(value: Any, tz: str) -> str:
-    """«07.12.2026, вс, 19:00» в часовом поясе площадки."""
+    """«12.12, суббота» в часовом поясе площадки (без года)."""
     moment = parse_datetime(value)
     if moment is None:
         return "время уточняется"
-    try:
-        zone = ZoneInfo(tz)
-    except Exception:
-        zone = UTC
-    local = moment.astimezone(zone)
-    return f"{local:%d.%m.%Y}, {WEEKDAYS[local.weekday()]}, {local:%H:%M}"
+    local = moment.astimezone(_zone(tz))
+    return f"{local:%d.%m}, {WEEKDAYS[local.weekday()]}"
+
+
+def fmt_time(starts_at: Any, ends_at: Any, tz: str) -> str:
+    """«18:30-23:30»; без конца события — только начало."""
+    start = parse_datetime(starts_at)
+    if start is None:
+        return "время уточняется"
+    local_start = start.astimezone(_zone(tz))
+    end = parse_datetime(ends_at)
+    if end is None:
+        return f"{local_start:%H:%M}"
+    return f"{local_start:%H:%M}-{end.astimezone(_zone(tz)):%H:%M}"
+
+
+def hosts_line(host_name: Any) -> str | None:
+    """«Ведущие: А, Б»; при одном ведущем — «Ведущий: А»."""
+    if not host_name:
+        return None
+    names = [part.strip() for part in str(host_name).split(",") if part.strip()]
+    if not names:
+        return None
+    label = "Ведущие" if len(names) > 1 else "Ведущий"
+    return f"{label}: {', '.join(names)}"
 
 
 def event_text(event: dict[str, Any], tz: str) -> str:
-    """Карточка события для лички: дата, формат, место, ведущий."""
-    title = str(event.get("title") or "Игра")
-    kind = KIND_LABELS.get(str(event.get("kind")), str(event.get("kind") or ""))
-    event_format = FORMAT_LABELS.get(str(event.get("format")), str(event.get("format") or ""))
-    lines = [f"🎭 {title}", f"📅 {fmt_when(event.get('starts_at'), tz)}"]
-    if kind or event_format:
-        lines.append("🎯 " + " · ".join(part for part in (kind, event_format) if part))
-    if event.get("venue"):
-        lines.append(f"📍 {event['venue']}")
-    if event.get("host_name"):
-        lines.append(f"🎙 Ведущий: {event['host_name']}")
-    capacity = event.get("capacity")
-    if capacity:
-        lines.append(f"🪑 Мест: {capacity}")
+    """Карточка события в личке — та же шапка, что и в посте клуба."""
+    lines = [
+        fmt_when(event.get("starts_at"), tz),
+        fmt_time(event.get("starts_at"), event.get("ends_at"), tz),
+    ]
+    event_format = FORMAT_LABELS.get(
+        str(event.get("format")), str(event.get("format") or "")
+    )
+    if event_format:
+        lines.append(event_format)
+    hosts = hosts_line(event.get("host_name"))
+    if hosts:
+        lines.append(hosts)
     return "\n".join(lines)
 
 
@@ -98,6 +137,16 @@ def looks_like_nick(text: str) -> bool:
     if not NICK_RE.fullmatch(candidate):
         return False
     return any(char.isalpha() for char in candidate)
+
+
+def parse_arrival_time(text: str) -> str | None:
+    """«19:30», «в 19.30», «приду к 20:00» → «19:30»/«20:00»; иначе None."""
+    match = TIME_RE.search(text or "")
+    if match is None:
+        return None
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    return f"{hour:02d}:{minute:02d}"
 
 
 def seat_suffix(place: int | None) -> str:

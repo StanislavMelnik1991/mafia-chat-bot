@@ -76,6 +76,8 @@ class ApiClient:
         kind: str = "registered",
         guest_of_tg_id: int | None = None,
         source: str | None = None,
+        table_no: int | None = None,
+        arrival_time: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """POST регистрации. Возвращает (регистрация, создана_ли_новая)."""
         body: dict[str, Any] = {"player": player, "kind": kind}
@@ -83,6 +85,10 @@ class ApiClient:
             body["guest_of_tg_id"] = guest_of_tg_id
         if source is not None:
             body["source"] = source
+        if table_no is not None:
+            body["table_no"] = table_no
+        if arrival_time is not None:
+            body["arrival_time"] = arrival_time
         response = await self._client.post(
             f"/api/events/{event_id}/registrations", json=body
         )
@@ -101,6 +107,25 @@ class ApiClient:
             data = {}
         created = response.status_code == 201
         return (data if isinstance(data, dict) else {}), created
+
+    async def update_registration(
+        self,
+        event_id: int,
+        registration_id: int,
+        *,
+        arrival_time: str | None = None,
+        table_no: int | None = None,
+    ) -> dict[str, Any]:
+        """PATCH регистрации: уточнить время прибытия или стол."""
+        body: dict[str, Any] = {}
+        if arrival_time is not None:
+            body["arrival_time"] = arrival_time
+        if table_no is not None:
+            body["table_no"] = table_no
+        data = await self._request(
+            "PATCH", f"/api/events/{event_id}/registrations/{registration_id}", json=body
+        )
+        return data if isinstance(data, dict) else {}
 
     async def cancel_registration(self, event_id: int, registration_id: int) -> dict[str, Any]:
         data = await self._request(

@@ -1,5 +1,6 @@
 """Внутренний API: события, публикации, регистрации, участники, outbox."""
 
+import re
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -9,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import models
 from app.main import app
-from tests.conftest import create_event, create_target, register, unique_tg_id
+from tests.conftest import create_event, create_target, register, unique_tg_id, unique_title
 
 
 async def _count(session: AsyncSession, model: type, *where: object) -> int:
@@ -89,7 +90,7 @@ async def test_admin_token_is_required() -> None:
 # --------------------------------------------------------------------------- #
 
 
-async def test_publish_creates_two_posts_and_is_idempotent(
+async def test_publish_creates_single_post_and_is_idempotent(
     client: httpx.AsyncClient, session: AsyncSession
 ) -> None:
     event = await create_event(client)
@@ -101,12 +102,17 @@ async def test_publish_creates_two_posts_and_is_idempotent(
     assert response.status_code == 202, response.text
     body = response.json()
     assert body["status"] == "published"
-    assert sorted(pub["kind"] for pub in body["publications"]) == ["announce", "players"]
-    assert sorted(row["kind"] for row in body["outbox"]) == ["announce", "players"]
+    # Один пост вместо двух: шапка живёт внутри поста участников.
+    assert [pub["kind"] for pub in body["publications"]] == ["players"]
+    assert [row["kind"] for row in body["outbox"]] == ["players"]
 
-    announce = next(row for row in body["outbox"] if row["kind"] == "announce")
-    assert event["title"] in announce["payload"]["text"]
-    assert announce["chat_id"] == target["chat_id"]
+    post = body["outbox"][0]
+    assert post["chat_id"] == target["chat_id"]
+    text = post["payload"]["text"]
+    assert "Спорт" in text
+    assert "Ведущий" in text
+    # Служебные поля и старое название в посте не показываются.
+    assert event["title"] not in text
 
     again = await client.post(
         f"/api/events/{event['id']}/publish", json={"target_id": target["id"]}
@@ -116,11 +122,11 @@ async def test_publish_creates_two_posts_and_is_idempotent(
         session, models.Publication, models.Publication.event_id == event["id"]
     )
     outbox = await _count(session, models.Outbox, models.Outbox.event_id == event["id"])
-    assert publications == 2
-    assert outbox == 2
+    assert publications == 1
+    assert outbox == 1
     detail = (await client.get(f"/api/events/{event['id']}")).json()
     assert detail["status"] == "published"
-    assert len(detail["publications"]) == 2
+    assert len(detail["publications"]) == 1
 
 
 async def test_publish_unknown_target(client: httpx.AsyncClient) -> None:
@@ -141,12 +147,11 @@ async def test_outbox_pending_done_and_fail(
     pending = await client.get("/api/outbox/pending", params={"limit": 50})
     assert pending.status_code == 200
     rows = [row for row in pending.json() if row["event_id"] == event["id"]]
-    assert sorted(row["kind"] for row in rows) == ["announce", "players"]
+    assert [row["kind"] for row in rows] == ["players"]
 
-    announce = next(row for row in rows if row["kind"] == "announce")
-    players = next(row for row in rows if row["kind"] == "players")
+    post = rows[0]
 
-    done = await client.post(f"/api/outbox/{announce['id']}/done", json={"message_id": 555})
+    done = await client.post(f"/api/outbox/{post['id']}/done", json={"message_id": 555})
     assert done.status_code == 200
     assert done.json()["status"] == "sent"
     assert done.json()["attempts"] == 1
@@ -156,7 +161,7 @@ async def test_outbox_pending_done_and_fail(
             select(models.Publication)
             .where(
                 models.Publication.event_id == event["id"],
-                models.Publication.kind == "announce",
+                models.Publication.kind == "players",
             )
             .execution_options(populate_existing=True)
         )
@@ -164,7 +169,7 @@ async def test_outbox_pending_done_and_fail(
     assert publications[0].message_id == 555
 
     failed = await client.post(
-        f"/api/outbox/{players['id']}/fail", json={"error": "Bad Request: chat not found"}
+        f"/api/outbox/{post['id']}/fail", json={"error": "Bad Request: chat not found"}
     )
     assert failed.status_code == 200
     body = failed.json()
@@ -384,12 +389,12 @@ async def test_guest_is_linked_to_host_player(
     )
     assert guest.status_code == 201, guest.text
     assert guest.json()["kind"] == "guest"
-    assert guest.json()["display"] == "Гость Хозяин"
+    assert guest.json()["display"] == "+1"
 
     second = await register(
         client, event["id"], player={}, kind="guest", guest_of_tg_id=host_tg
     )
-    assert second.json()["display"] == "Гость Хозяин 2"
+    assert second.json()["display"] == "+1"
 
     guest_player = (
         await session.execute(
@@ -465,7 +470,12 @@ async def test_outbox_debounce_five_registrations_one_pending(
     assert len(rows) == 1
     row = rows[0]
     assert row.status == "pending"
-    assert f"участники ({registrations})" in row.payload["text"]
+    numbered = [
+        line
+        for line in row.payload["text"].splitlines()
+        if re.match(r"^\d+\. \S", line)
+    ]
+    assert len(numbered) == registrations
 
     now = datetime.now(UTC)
     assert row.available_at > now + timedelta(seconds=1)
@@ -474,3 +484,107 @@ async def test_outbox_debounce_five_registrations_one_pending(
     pending = await client.get("/api/outbox/pending", params={"limit": 100})
     ids = [item["id"] for item in pending.json()]
     assert row.id not in ids, "дебаунс: строка players ещё не должна быть доступна"
+
+
+# --------------------------------------------------------------------------- #
+# Столы и время прибытия
+# --------------------------------------------------------------------------- #
+
+
+async def test_event_accepts_tables_and_cta(client: httpx.AsyncClient) -> None:
+    event = await create_event(
+        client,
+        tables_count=2,
+        table_capacities=[12, 10],
+        cta_text="Сбор в 18:00 у бара",
+    )
+    assert event["tables_count"] == 2
+    assert event["table_capacities"] == [12, 10]
+    assert event["cta_text"] == "Сбор в 18:00 у бара"
+
+    bad = await client.post(
+        "/api/events",
+        json={
+            "title": unique_title(),
+            "kind": "game_day",
+            "format": "sport",
+            "starts_at": (datetime.now(UTC) + timedelta(days=2)).isoformat(),
+            "tables_count": 2,
+            "table_capacities": [10],
+        },
+    )
+    assert bad.status_code == 422
+
+
+async def test_registration_stores_table_and_arrival(client: httpx.AsyncClient) -> None:
+    event = await create_event(client, tables_count=2, capacity=10)
+    created = await register(
+        client,
+        event["id"],
+        player={"tg_id": unique_tg_id(), "nick": "СтолВторой"},
+        table_no=2,
+        arrival_time="19:30",
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["table_no"] == 2
+    assert body["arrival_time"] == "19:30"
+
+    bad_time = await register(
+        client,
+        event["id"],
+        player={"tg_id": unique_tg_id(), "nick": "ПлохоеВремя"},
+        arrival_time="25:99",
+    )
+    assert bad_time.status_code == 422
+
+    bad_table = await register(
+        client,
+        event["id"],
+        player={"tg_id": unique_tg_id(), "nick": "ПлохойСтол"},
+        table_no=3,
+    )
+    assert bad_table.status_code == 422
+
+    guest = await register(
+        client,
+        event["id"],
+        player={},
+        kind="guest",
+        table_no=2,
+        arrival_time="19:00",
+    )
+    assert guest.status_code == 201, guest.text
+    assert guest.json()["arrival_time"] == "19:00"
+
+
+async def test_patch_registration_updates_time_and_post(
+    client: httpx.AsyncClient, session: AsyncSession
+) -> None:
+    event = await create_event(client, capacity=3)
+    target = await create_target(client)
+    await client.post(f"/api/events/{event['id']}/publish", json={"target_id": target["id"]})
+
+    created = await register(
+        client, event["id"], player={"tg_id": unique_tg_id(), "nick": "Поздний"}
+    )
+    reg_id = created.json()["id"]
+    assert created.json()["arrival_time"] is None
+
+    patched = await client.patch(
+        f"/api/events/{event['id']}/registrations/{reg_id}",
+        json={"arrival_time": "20:15"},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["arrival_time"] == "20:15"
+
+    bad = await client.patch(
+        f"/api/events/{event['id']}/registrations/{reg_id}",
+        json={"arrival_time": "вечером"},
+    )
+    assert bad.status_code == 422
+
+    rows = await _outbox_rows(session, event["id"], "players")
+    assert len(rows) == 1
+    # Правка времени тоже помечает пост грязным: в тексте ждём время.
+    assert "1. Поздний 20:15" in rows[0].payload["text"]

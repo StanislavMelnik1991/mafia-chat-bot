@@ -1,14 +1,17 @@
 """Pydantic-схемы внутреннего API."""
 
+import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 EventKind = Literal["tournament", "game_day"]
 EventFormat = Literal["sport", "semisport", "city"]
 RegistrationKind = Literal["registered", "guest", "anonymous"]
 RegistrationSource = Literal["bot_dm", "admin", "guest", "anonymous"]
+
+ARRIVAL_TIME_RE = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 
 
 class EventCreate(BaseModel):
@@ -18,16 +21,25 @@ class EventCreate(BaseModel):
     kind: EventKind
     format: EventFormat
     starts_at: datetime
+    ends_at: datetime | None = None
     venue: str | None = Field(default=None, max_length=255)
     host_name: str | None = Field(default=None, max_length=120)
     capacity: int | None = None
+    tables_count: int = 1
+    table_capacities: list[int] | None = None
+    cta_text: str | None = Field(default=None, max_length=2000)
     notes: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def _aware(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value
 
     @field_validator("starts_at")
     @classmethod
-    def _future_and_aware(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=UTC)
+    def _future(cls, value: datetime) -> datetime:
         if value <= datetime.now(UTC):
             raise ValueError("starts_at должен быть в будущем")
         return value
@@ -38,6 +50,29 @@ class EventCreate(BaseModel):
         if value is not None and value <= 0:
             raise ValueError("capacity должен быть больше 0")
         return value
+
+    @field_validator("tables_count")
+    @classmethod
+    def _positive_tables(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("tables_count должен быть больше 0")
+        return value
+
+    @field_validator("table_capacities")
+    @classmethod
+    def _positive_table_capacities(cls, value: list[int] | None) -> list[int] | None:
+        if value is not None and any(item <= 0 for item in value):
+            raise ValueError("размер стола должен быть больше 0")
+        return value
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "EventCreate":
+        if self.ends_at is not None and self.ends_at <= self.starts_at:
+            raise ValueError("ends_at должен быть позже starts_at")
+        if self.table_capacities is not None:
+            if len(self.table_capacities) != self.tables_count:
+                raise ValueError("table_capacities должен совпадать по длине с tables_count")
+        return self
 
 
 class EventOut(BaseModel):
@@ -50,9 +85,13 @@ class EventOut(BaseModel):
     kind: str
     format: str
     starts_at: datetime
+    ends_at: datetime | None
     venue: str | None
     host_name: str | None
     capacity: int | None
+    tables_count: int
+    table_capacities: list[int] | None
+    cta_text: str | None
     status: str
     notes: str | None
     created_at: datetime
@@ -121,6 +160,35 @@ class RegistrationIn(BaseModel):
     kind: RegistrationKind = "registered"
     guest_of_tg_id: int | None = None
     source: RegistrationSource | None = None
+    table_no: int = Field(default=1, ge=1)
+    arrival_time: str | None = None
+
+    @field_validator("arrival_time")
+    @classmethod
+    def _arrival_time(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not re.fullmatch(ARRIVAL_TIME_RE, cleaned):
+            raise ValueError("arrival_time должен быть в формате HH:MM")
+        return cleaned
+
+
+class RegistrationPatchIn(BaseModel):
+    """Тело PATCH /api/events/{id}/registrations/{reg_id}: уточнение времени/стола."""
+
+    table_no: int | None = Field(default=None, ge=1)
+    arrival_time: str | None = None
+
+    @field_validator("arrival_time")
+    @classmethod
+    def _arrival_time(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not re.fullmatch(ARRIVAL_TIME_RE, cleaned):
+            raise ValueError("arrival_time должен быть в формате HH:MM")
+        return cleaned
 
 
 class RegistrationOut(BaseModel):
@@ -134,6 +202,8 @@ class RegistrationOut(BaseModel):
     status: str
     source: str
     seat_no: int | None
+    table_no: int
+    arrival_time: str | None
     created_at: datetime
 
 

@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    ARRAY,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     text,
 )
@@ -71,9 +73,16 @@ class Event(Base):
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     format: Mapped[str] = mapped_column(String(32), nullable=False)
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     venue: Mapped[str | None] = mapped_column(String(255))
     host_name: Mapped[str | None] = mapped_column(String(120))
+    # Размер одного стола; ``table_capacities`` (если задан) уточняет каждый стол.
     capacity: Mapped[int | None] = mapped_column(Integer)
+    tables_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    table_capacities: Mapped[list[int] | None] = mapped_column(ARRAY(Integer))
+    cta_text: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, server_default=text("'draft'")
     )
@@ -100,6 +109,14 @@ class Event(Base):
             name="ck_events_status",
         ),
         CheckConstraint("capacity IS NULL OR capacity > 0", name="ck_events_capacity"),
+        CheckConstraint("tables_count > 0", name="ck_events_tables_count"),
+        CheckConstraint(
+            "table_capacities IS NULL"
+            " OR (cardinality(table_capacities) = tables_count"
+            " AND array_position(table_capacities, NULL) IS NULL)",
+            name="ck_events_table_capacities",
+        ),
+        CheckConstraint("ends_at IS NULL OR ends_at > starts_at", name="ck_events_ends_at"),
         Index("ix_events_starts_at", "starts_at"),
     )
 
@@ -162,6 +179,10 @@ class Registration(Base):
     )
     source: Mapped[str] = mapped_column(String(16), nullable=False)
     seat_no: Mapped[int | None] = mapped_column(Integer)
+    table_no: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    arrival_time: Mapped[str | None] = mapped_column(String(5))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
     )
@@ -179,6 +200,12 @@ class Registration(Base):
         CheckConstraint(
             "source IN ('bot_dm', 'admin', 'guest', 'anonymous')",
             name="ck_registrations_source",
+        ),
+        CheckConstraint("table_no > 0", name="ck_registrations_table_no"),
+        CheckConstraint(
+            "arrival_time IS NULL"
+            " OR arrival_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'",
+            name="ck_registrations_arrival_time",
         ),
         CheckConstraint(
             "NOT is_anonymous OR (anon_seq IS NOT NULL"

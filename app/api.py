@@ -25,6 +25,7 @@ from app.schemas import (
     PublishOut,
     RegistrationIn,
     RegistrationOut,
+    RegistrationPatchIn,
     TargetCreate,
     TargetOut,
 )
@@ -53,6 +54,8 @@ def _registration_out(
         status=reg.status,
         source=reg.source,
         seat_no=reg.seat_no,
+        table_no=reg.table_no or 1,
+        arrival_time=reg.arrival_time,
         created_at=reg.created_at,
     )
 
@@ -135,6 +138,35 @@ async def create_registration(
     payload = _registration_out(reg, player)
     await session.commit()
     response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+    return payload
+
+
+@router.patch(
+    "/events/{event_id}/registrations/{registration_id}",
+    response_model=RegistrationOut,
+)
+async def update_registration(
+    event_id: int,
+    registration_id: int,
+    data: RegistrationPatchIn,
+    session: SessionDep,
+) -> RegistrationOut:
+    """Уточнить стол и время прибытия: шаг «во сколько будете?» в боте."""
+    try:
+        event = await services.get_event(session, event_id)
+        reg = await services.update_registration(
+            session,
+            event,
+            registration_id,
+            table_no=data.table_no,
+            arrival_time=data.arrival_time,
+        )
+    except services.DomainError as exc:
+        await session.rollback()
+        raise _as_http(exc) from exc
+    player = await session.get(models.Player, reg.player_id) if reg.player_id else None
+    payload = _registration_out(reg, player)
+    await session.commit()
     return payload
 
 
