@@ -43,6 +43,9 @@ class EventCreate(BaseModel):
     table_capacities: list[int] | None = None
     cta_text: str | None = Field(default=None, max_length=2000)
     notes: str | None = Field(default=None, max_length=2000)
+    # Обложка: id уже загруженного файла (POST /api/media). Проверка существования —
+    # в сервисе: несуществующий id даёт 422 с текстом, а не 500 внешнего ключа.
+    cover_media_id: int | None = Field(default=None, gt=0)
 
     @field_validator("starts_at", "ends_at")
     @classmethod
@@ -89,6 +92,18 @@ class EventCreate(BaseModel):
         return self
 
 
+class MediaOut(BaseModel):
+    """Файл обложки в ответах API: метаданные и ссылка на скачивание."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    sha256: str
+    content_type: str
+    size_bytes: int
+    url: str
+
+
 class EventOut(BaseModel):
     """Событие в ответах API."""
 
@@ -108,6 +123,7 @@ class EventOut(BaseModel):
     cta_text: str | None
     status: str
     notes: str | None
+    cover: MediaOut | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -120,6 +136,7 @@ class PublicationOut(BaseModel):
     target_id: int
     kind: str
     message_id: int | None
+    photo_message_id: int | None = None
     thread_id: int | None
     rendered_hash: str | None
     updated_at: datetime
@@ -318,9 +335,14 @@ class ScheduleOut(BaseModel):
 
 
 class OutboxDoneIn(BaseModel):
-    """Тело POST /api/outbox/{id}/done."""
+    """Тело POST /api/outbox/{id}/done.
+
+    ``photo_message_id`` — номер фото-сообщения, когда фото ушло отдельно от
+    текста (подпись не влезла в лимит): пишется в ``publications`` и в payload.
+    """
 
     message_id: int | None = None
+    photo_message_id: int | None = Field(default=None, gt=0)
 
 
 class OutboxFailIn(BaseModel):
@@ -463,3 +485,184 @@ class PlayerStatsOut(BaseModel):
     rated_games: int
     avg_skill_points: float | None
     total_points: float
+
+
+# --------------------------------------------------------------------------- #
+# Контент-посты: свободный текст
+# --------------------------------------------------------------------------- #
+
+CONTENT_TEXT_MAX = 4000
+
+
+class ContentPostIn(BaseModel):
+    """Тело POST /api/posts: текст уходит в канал как есть, без рендера.
+
+    ``author_tg_id`` можно не передавать: тогда автором становится актор из
+    ``X-Actor-Tg-Id`` (или владелец токена). Это нужно инструментам, которые
+    берут tg_id из сессии и не дают подменить автора параметром.
+    """
+
+    target_id: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=CONTENT_TEXT_MAX)
+    event_id: int | None = Field(default=None, gt=0)
+    author_tg_id: int | None = Field(default=None, gt=0)
+    # Обложка ставится только при создании поста: правкой её не меняем (см. ниже).
+    cover_media_id: int | None = Field(default=None, gt=0)
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        # Текст не нормализуем: «как есть» важно для автора. Пустой и пробельный
+        # Telegram не примет, поэтому такой запрос отклоняем сразу.
+        if not value.strip():
+            raise ValueError("текст поста не может быть пустым")
+        return value
+
+
+class ContentPostPatchIn(BaseModel):
+    """Тело PUT /api/posts/{id}: новый текст целиком.
+
+    Обложку правкой не меняем: ``cover_media_id`` в теле — 422. Так у бота и
+    админки нет пути «молча подменить фото уже опубликованного поста».
+    """
+
+    text: str = Field(min_length=1, max_length=CONTENT_TEXT_MAX)
+    cover_media_id: int | None = Field(default=None, gt=0)
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("текст поста не может быть пустым")
+        return value
+
+    @model_validator(mode="after")
+    def _cover_not_editable(self) -> "ContentPostPatchIn":
+        # model_fields_set различает «поле не передали» и «передали null»:
+        # обложку нельзя ни поставить, ни снять правкой.
+        if "cover_media_id" in self.model_fields_set:
+            raise ValueError(
+                "обложку поста правкой не меняем: cover_media_id задаётся только "
+                "при создании поста"
+            )
+        return self
+
+
+class ContentPostAuthor(BaseModel):
+    """Автор поста: tg_id и человекочитаемое имя, если оно известно."""
+
+    tg_id: int
+    name: str | None = None
+
+
+class ContentPostOut(BaseModel):
+    """Пост в ответах API: текст, автор, статус и ссылка на сообщение в канале."""
+
+    id: int
+    event_id: int | None
+    target_id: int
+    text: str
+    author_tg_id: int
+    author: ContentPostAuthor
+    status: str
+    publication_id: int | None
+    message_id: int | None
+    link: str | None
+    cover: MediaOut | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ContentPostsOut(BaseModel):
+    """Ответ GET /api/posts: посты окна по возрастанию создания."""
+
+    items: list[ContentPostOut] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# Акторы: сотрудники и токены (управление — только owner)
+# --------------------------------------------------------------------------- #
+
+StaffRole = Literal["owner", "staff"]
+
+
+class StaffIn(BaseModel):
+    """Тело POST /api/staff: карточка сотрудника (создать или обновить)."""
+
+    tg_id: int = Field(gt=0)
+    name: str = Field(min_length=1, max_length=200)
+    role: StaffRole
+    active: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("имя сотрудника не может быть пустым")
+        return cleaned
+
+
+class StaffPatch(BaseModel):
+    """Тело PATCH /api/staff/{tg_id}: точечное изменение полей."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    role: StaffRole | None = None
+    active: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("имя сотрудника не может быть пустым")
+        return cleaned
+
+
+class StaffOut(BaseModel):
+    """Сотрудник в ответах API."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    tg_id: int
+    name: str
+    role: str
+    active: bool
+    created_at: datetime
+
+
+class ApiTokenIn(BaseModel):
+    """Тело POST /api/tokens: роль, подпись и необязательная привязка к staff."""
+
+    role: StaffRole
+    label: str = Field(min_length=1, max_length=200)
+    staff_id: int | None = Field(default=None, gt=0)
+
+    @field_validator("label")
+    @classmethod
+    def _label(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("подпись токена не может быть пустой")
+        return cleaned
+
+
+class ApiTokenOut(BaseModel):
+    """Токен без секрета: hash и открытое значение наружу не отдаются."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    role: str
+    label: str
+    staff_id: int | None
+    created_at: datetime
+    revoked_at: datetime | None
+
+
+class ApiTokenCreated(ApiTokenOut):
+    """Ответ POST /api/tokens: единственный раз, когда виден открытый токен."""
+
+    token: str

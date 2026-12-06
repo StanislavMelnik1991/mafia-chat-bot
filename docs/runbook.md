@@ -303,3 +303,179 @@ docker compose exec -T api ruff check .
 * Нет ретраев с backoff: после `attempts >= 3` строка помечается `failed`.
 * `DELETE` регистрации — только статус `cancelled`, история сохраняется.
 * Бот не читает БД: всё через внутренний API и `X-Admin-Token`.
+
+## 17. Плагин мафии в контейнере hermes-tg (админ-бот)
+
+Инструменты клуба живут в плагине Hermes `plugins/mafia_hermes/` (репозиторий), а в
+контейнере — копия в `/opt/hermes-tg/data/plugins/mafia_hermes`. Это именно плагин
+(не MCP): инструменты исполняются в процессе gateway и поэтому видят сессию
+(`gateway.session_context`), откуда берут tg_id автора.
+
+Эксплуатация контура — добавление сотрудника (пейринг), выпуск и отзыв токена,
+публикация и откат поста, матрица прав staff/owner/service — в
+[`docs/admin-contour.md`](admin-contour.md).
+
+### 17.1. Что даёт плагин
+
+| Инструмент | Что делает | API |
+|---|---|---|
+| `publish_post` | пост свободным текстом в канал; `cover_path` — с обложкой | `POST /api/media` (если фото) + `POST /api/posts` |
+| `edit_post` | заменить текст поста | `PUT /api/posts/{id}` |
+| `delete_post` | снять пост и удалить сообщение | `DELETE /api/posts/{id}` |
+| `list_posts` | посты за окно времени | `GET /api/posts` |
+| `upload_media` | загрузить фото (JPEG/PNG/WebP ≤10 МиБ) → `media_id` | `POST /api/media` |
+| `create_event` | создать игровой день/турнир; `cover_path` — с обложкой | `POST /api/media` (если фото) + `POST /api/events` |
+| `set_event_cover` | поставить обложку черновику события одной операцией | `POST /api/events/{id}/cover` |
+| `add_registration` | записать участника | `POST /api/events/{id}/registrations` |
+| `enter_results` | создать партию и внести результаты | `POST /api/events/{id}/games` + `PUT /api/games/{id}/results` |
+| `whoami` | tg_id, имя и роль из `staff` | `GET /api/staff` |
+
+Авторство: каждый пишущий инструмент читает `HERMES_SESSION_USER_ID` и
+`HERMES_SESSION_USER_NAME` и отправляет `X-Actor-Tg-Id` + `X-Api-Token`.
+Параметра `author`/`author_tg_id` в схемах нет вообще — промптом автора не подменить.
+Тело `POST /api/posts` идёт без автора: API берёт его из заголовка.
+
+Обложки (`upload_media`, `set_event_cover`, `cover_path` у `publish_post` и
+`create_event`):
+
+* `file_path`/`cover_path` — **локальный путь к файлу фото, которое агент получил в
+  сообщении** (`«путь к файлу фото, которое ты получил в сообщении»` в описании схемы).
+  Агент берёт путь из вложения сессии Hermes; URL не принимается — файл читается с
+  диска контейнера и уходит multipart-полем `file`. Несуществующий путь — текст
+  «Не выполнено: некорректные параметры — … файл не найден …», запроса в API нет.
+* `upload_media(file_path)` → `media_id: N, url: /api/media/N`. Ответ — ровно две
+  величины: `media_id` для `cover_media_id` и ссылка на файл. Повторная загрузка тех
+  же байтов возвращает тот же `media_id` (дедуп по `sha256`).
+* `create_event(..., cover_path)` и `publish_post(..., cover_path)` сначала вызывают
+  `POST /api/media`, затем основной POST с `cover_media_id` — в API уходит два запроса.
+* `set_event_cover(event_id, file_path)` — одна операция `POST /api/events/{id}/cover`
+  (загрузка + привязка). Только для `draft`: у опубликованного события API отвечает
+  409 «обложку опубликованного события не меняем», инструмент возвращает это текстом
+  (`Не выполнено: Ошибка API 409 …`) без исключения и без трейсбека в логе gateway.
+
+### 17.2. Окружение контейнера (`/opt/hermes-tg/data/.env`, mode 600, uid 10000)
+
+```
+MAFIA_API_TOKEN=<токен плагина>      # X-Api-Token; секрет, в git и логи не попадает
+MAFIA_API_URL=http://api:8080        # сеть mafia_default
+MAFIA_DEFAULT_TARGET_ID=110          # id цели из /api/targets (@drani4ak_test_chennel)
+```
+
+Токен плагина — **роль owner**: `whoami` читает справочник сотрудников, а `GET /api/staff`
+доступен только owner/service (API под плагин не меняется). Авторство при этом всё равно
+из сессии, а не из токена. Выпуск токена (значение печатается один раз, в консоль его
+лучше не выводить):
+
+```bash
+ADM=$(grep -E '^ADMIN_API_TOKEN=' /opt/mafia/.env | cut -d= -f2-)
+curl -sS -X POST http://127.0.0.1:8080/api/tokens \
+  -H "X-Admin-Token: $ADM" -H 'Content-Type: application/json' \
+  -d '{"role":"owner","label":"mafia-hermes-plugin"}'
+# {"id":199,"role":"owner","label":"mafia-hermes-plugin",...,"token":"<один раз>"}
+```
+
+Сотрудник для `whoami` заводится один раз (tg_id должен совпадать с тем, кто пишет боту):
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/staff \
+  -H "X-Admin-Token: $ADM" -H 'Content-Type: application/json' \
+  -d '{"tg_id":111,"name":"Ира","role":"staff","active":true}'
+```
+
+### 17.3. Установка / обновление
+
+```bash
+# 1. код из репозитория → каталог плагинов контейнера
+cp -r /opt/mafia/plugins/mafia_hermes /opt/hermes-tg/data/plugins/
+chown -R 10000:10000 /opt/hermes-tg/data/plugins/mafia_hermes
+chmod -R a+rX /opt/hermes-tg/data/plugins/mafia_hermes
+
+# 2. включить плагин и его набор инструментов для telegram
+docker exec hermes-tg hermes plugins enable mafia_hermes
+docker exec hermes-tg hermes tools enable mafia_hermes --platform telegram
+
+# 3. перезапустить контейнер (подхватит .env и плагин)
+cd /opt/hermes-tg && docker compose restart gateway
+# если compose-рестарт недоступен: docker exec hermes-tg /command/s6-svc -r \
+#   /run/hermes-service/gateway-default
+```
+
+Правки кода плагина требуют повторного копирования (шаг 1) и рестарта: `/opt/mafia` в
+контейнер не смонтирован.
+
+### 17.4. Проверка
+
+```bash
+# плагин включён
+docker exec hermes-tg hermes plugins list | grep mafia_hermes
+# набор инструментов для telegram: mafia_hermes ✓, terminal ✗
+docker exec hermes-tg hermes tools list --platform telegram
+
+# живые вызовы в процессе, который видит сессию Hermes
+docker cp /opt/mafia/plugins/mafia_hermes/harness.py hermes-tg:/tmp/harness_mafia_plugin.py
+H="docker exec -u 10000:10000 -e HOME=/opt/data hermes-tg /opt/hermes/.venv/bin/python"
+$H /tmp/harness_mafia_plugin.py publish
+# post_id: N, автор в ответе — tg 111
+$H /tmp/harness_mafia_plugin.py whoami
+
+# обложки: файл сначала кладём в контейнер, затем путь передаём инструменту
+docker cp /tmp/cover.png hermes-tg:/tmp/cover.png
+docker exec -u 10000:10000 hermes-tg chown 10000:10000 /tmp/cover.png
+$H /tmp/harness_mafia_plugin.py upload /tmp/cover.png
+# upload_media: media_id: 29, url: /api/media/29
+$H /tmp/harness_mafia_plugin.py create_event "Игровой день" 2026-12-12T18:30:00+03:00 /tmp/cover.png
+# create_event: Событие #308 создано: «Игровой день», …, обложка media_id 29
+$H /tmp/harness_mafia_plugin.py publish "Пост с обложкой" /tmp/cover.png
+# publish_post: Пост #52 опубликован (…, обложка media_id 29)
+$H /tmp/harness_mafia_plugin.py set_cover 308 /tmp/cover.png
+# у draft — «Обложка события #308 обновлена: media_id …»;
+# у опубликованного — «Не выполнено: Ошибка API 409 … обложку опубликованного события не меняем»
+$H /tmp/harness_mafia_plugin.py delete N
+$H /tmp/harness_mafia_plugin.py tools
+
+# пост в базе: автор — из сессии
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, author_tg_id, status, publication_id from content_posts order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select action, actor_tg_id, object_type, object_id from audit_log order by id desc limit 5;"
+
+# обложки: файл, привязка к событию/посту и номер фото-сообщения в канале
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, content_type, size_bytes, path from media order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, status, cover_media_id from events order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, cover_media_id, publication_id from content_posts order by id desc limit 3;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select id, kind, message_id, photo_message_id from publications order by id desc limit 5;"
+docker compose exec -T db psql -U mafia -d mafia -c \
+  "select count(*) as failed from outbox where status='failed';"
+```
+
+Юнит-тесты плагина (без Hermes, с заменителем `gateway.session_context`):
+
+```bash
+docker compose exec -T api pytest -q tests/test_plugin_mafia_hermes.py
+```
+
+### 17.5. Типовые ошибки
+
+* `Не выполнено: не задан MAFIA_API_TOKEN…` — переменной нет в `.env` контейнера или
+  контейнер не перезапускался после правки `.env`.
+* `Не выполнено: в сессии Hermes нет tg_id…` — вызов пришёл не из мессенджера (CLI/cron):
+  автора взять неоткуда, инструмент в API не ходит.
+* `Не выполнено: Ошибка API 401 … неизвестный или отозванный токен` — токен отозван
+  (`DELETE /api/tokens/{id}`); выпустить новый и обновить `.env`.
+* `Не выполнено: Ошибка API 403 …` — у токена не хватает прав (например, staff-токен на
+  `GET /api/staff`); тексты ошибок не содержат токена.
+* `Не выполнено: не задан target_id…` — не передан `target_id` и пуст
+  `MAFIA_DEFAULT_TARGET_ID`.
+* `Не выполнено: Ошибка API 409 … обложку опубликованного события не меняем` — попытка
+  поставить обложку событию не в `draft` (анонс уже в канале). Это нормальный ответ,
+  не сбой: обложку меняют до публикации, через `set_event_cover` у черновика.
+* `Не выполнено: некорректные параметры — cover_path: файл не найден …` — агент передал
+  путь, которого нет в контейнере (URL вместо локального пути или файл вложения ещё не
+  скачан). Нужен локальный путь из вложения сессии Hermes.
+* `Не выполнено: Ошибка API 415 …` / `413 …` — не JPEG/PNG/WebP (формат по магическим
+  байтам, не по расширению) или файл больше 10 МиБ.
+

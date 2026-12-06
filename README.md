@@ -47,7 +47,17 @@
 * показывать игроку его статистику: `GET /api/players/{tg_id}/stats` (окно
   `from`/`to`, игры, победы, роли, партии с баллами, средний доп. балл и всего
   баллов; гости и анонимы не считаются) и команду `/stats` в личке — кнопки
-  «7 дней», «30 дней», «Всё время» или `/stats 30` без кнопок.
+  «7 дней», «30 дней», «Всё время» или `/stats 30` без кнопок;
+* публиковать посты свободным текстом без шаблона и рендера: `POST /api/posts`
+  (автор фиксируется), править сообщение `PUT /api/posts/{id}` (дебаунс, ≤3 с) и
+  снимать `DELETE /api/posts/{id}` (идемпотентно); список с автором и ссылкой —
+  `GET /api/posts?from&to&author_tg_id`;
+* принимать обложки события и контент-поста: `POST /api/media` (JPEG/PNG/WebP по
+  магическим байтам, ≤10 МиБ, дедуп по sha256), `POST /api/events/{id}/cover`
+  загрузкой одной операцией и `DELETE /api/events/{id}/cover` — только у
+  черновика. Файл лежит на общем томе `media` (`MEDIA_ROOT`), в outbox едет
+  `payload.photo = {media_id, path}`, и бот отправляет фото с подписью или
+  отдельным сообщением.
 
 **Не умеет (честно)**
 
@@ -73,7 +83,7 @@
 | `Dockerfile`, `docker-entrypoint.sh` | сборка api, `alembic upgrade head` перед стартом uvicorn |
 | `app/main.py` | FastAPI-приложение, `GET /health` (проверяет БД) |
 | `app/api.py` | внутренний API `/api/*` (заголовок `X-Admin-Token`) |
-| `app/models.py` | доменные модели: targets, events, players, registrations, publications, outbox |
+| `app/models.py` | доменные модели: targets, events, players, registrations, publications, content_posts, media, outbox |
 | `app/services.py` | правила домена: регистрация, публикация, дебаунс outbox |
 | `app/render.py` | рендер поста клуба: `players_text` — шапка, столы, призыв (лимит 4000) |
 | `app/nicks.py` | канонизация ников в `nick_slug` |
@@ -81,10 +91,11 @@
 | `app/security.py` | проверка `X-Admin-Token` против `ADMIN_API_TOKEN` |
 | `app/db.py` | async-движок SQLAlchemy 2 + asyncpg, `Base`, `check_db()` |
 | `app/config.py` | настройки из переменных окружения (pydantic-settings) |
-| `migrations/` | Alembic: `0001_initial`, `0002_domain`, `0003_club_style`, `0004_target_username` |
+| `migrations/` | Alembic: `0001_initial`, `0002_domain`, `0003_club_style`, `0004_target_username`, `0005_accounting`, `0006_actors`, `0007_content_posts`, `0008_readonly`, `0009_media` |
 | `bot/` | публичный бот: aiogram 3, httpx-клиент API, outbox-поллер (`python -m bot`) |
 | `tests/` | pytest: health, API домена и расписания, ограничения схемы, рендер, ники, бот на respx-моках |
 | `docs/runbook.md` | операционка: поднять, создать событие, очередь, откат, 401/403 Telegram |
+| `docs/admin-contour.md` | эксплуатация админ-контура: добавить сотрудника (пейринг), выпуск и отзыв токена, публикация и откат поста, матрица прав |
 | `.github/workflows/ci.yml` | CI: ruff + alembic + pytest на postgres-сервисе |
 
 ## Быстрый старт
@@ -121,6 +132,12 @@ make revision m="add events"   # новая пустая ревизия
 Пустой `ADMIN_API_TOKEN` = API отвечает `503` (а не пускает всех). `SITE_TZ` задаёт часовой
 пояс площадки для текстов постов (по умолчанию `Europe/Moscow`).
 
+Медиа: `MEDIA_ROOT` — корень хранилища внутри контейнера (по умолчанию `/data/media`,
+общий named volume `media` у `api` и `bot`), `MEDIA_MAX_BYTES` — предел размера
+загружаемого файла (по умолчанию `10485760`, 10 МиБ). Абсолютный корень в БД не
+хранится: `media.path` относительный (`YYYY/MM/<sha256>.<ext>`), бот склеивает его
+со своим `MEDIA_ROOT`.
+
 ## Домен среза A
 
 Шесть таблиц (`0002_domain`):
@@ -143,25 +160,79 @@ make revision m="add events"   # новая пустая ревизия
 `game_participants` (роль, `team_result`, баллы `points_win`/`points_skill`/`penalty`
 с CHECK по диапазонам, `UNIQUE(game_id, registration_id)`).
 
+Акторы (`0006_actors`): `staff` (tg_id, имя, роль owner|staff, active),
+`api_tokens` (SHA-256 токена, привязка к staff NULL, роль, подпись, `revoked_at`)
+и `audit_log` (автор `actor_tg_id`, роль, действие, объект, `payload` JSONB).
+
 ## Внутренний API
 
-Все роуты требуют `X-Admin-Token` (кроме `/health`).
+Каждый роут требует токен (кроме `/health`):
+
+* `X-Admin-Token` — сервисный токен из `ADMIN_API_TOKEN` (им ходит публичный
+  бот), роль `service`, в аудите `actor_tg_id = NULL`;
+* `X-Api-Token` — токен человека из `api_tokens` (роль `owner` или `staff`).
+
+`X-Actor-Tg-Id` — только авторство для аудита: он не меняет роль и не повышает
+прав. Без токена — 401, неизвестный или отозванный токен — 401, нехватка прав —
+403 с текстом, в котором названы роль и нужное право.
 
 | Метод и путь | Что делает |
 | --- | --- |
 | `POST /api/targets`, `GET /api/targets` | цели публикации (нужны для `publish`); `username` канала — для ссылок в расписании |
 | `PATCH /api/targets/{id}` | уточнить `username` / `title` / `is_active` цели |
-| `POST /api/events` | создать событие (201); `starts_at` в будущем, `capacity > 0`, `tables_count >= 1`, `table_capacities` = длина `tables_count` |
+| `POST /api/events` | создать событие (201); `starts_at` в будущем, `capacity > 0`, `tables_count >= 1`, `table_capacities` = длина `tables_count`; `cover_media_id` — id из `POST /api/media` (несуществующий — 422) |
 | `GET /api/events?from=&to=&tg_id=&status=` | расписание окна (`from=now`, `to=from+7 дней`, `limit=20`): `starts_at ASC`, флаг `registered` для `tg_id`, публикации с `message_id` и `username` |
 | `GET /api/events/{id}` | событие + строки публикаций |
 | `POST /api/events/{id}/publish` | `{target_id}`: одна публикация `players` + outbox, статус `published` (202) |
+| `POST /api/events/{id}/cover` | multipart `file`: загрузить и поставить обложку одной операцией (только `draft`, иначе 409); audit `upload_cover` |
+| `DELETE /api/events/{id}/cover` | снять обложку (`cover_media_id=NULL`, только `draft`, иначе 409); audit `delete_cover` |
 | `POST /api/events/{id}/registrations` | запись игрока/гостя/анонима с `table_no` и `arrival_time` (201, повторно — 200); в ответе объект `player` (`id`, `tg_id`, `nick`, `display`, `has_nick`) |
 | `PATCH /api/events/{id}/registrations/{reg_id}` | уточнить `table_no` / `arrival_time` (вносит админ, вручную) |
 | `DELETE /api/events/{id}/registrations/{reg_id}` | отмена: статус `cancelled`, строка остаётся |
 | `GET /api/events/{id}/participants` | участники в порядке заявок (стол, затем `created_at`) + `total` |
 | `GET /api/outbox/pending?limit=20` | `pending` со сроком `available_at <= now()` |
-| `POST /api/outbox/{id}/done` | `{message_id?}`: статус `sent`, `message_id` пишется в publications |
+| `POST /api/outbox/{id}/done` | `{message_id?, photo_message_id?}`: статус `sent`, номера пишутся в publications и в payload |
 | `POST /api/outbox/{id}/fail` | `{error}`: статус `failed`, текст ошибки в `last_error` |
+
+### Акторы, роли и аудит (`0006_actors`)
+
+`staff` — сотрудник клуба (`tg_id`, `name`, `role` owner|staff, `active`),
+`api_tokens` — токены (`token_sha256` UNIQUE, `staff_id` FK NULL, `role`,
+`label`, `revoked_at`), `audit_log` — аудит мутаций (`at`, `actor_tg_id`,
+`role`, `action`, `object_type`, `object_id`, `payload` JSONB).
+
+| Право | `service` (бот) | `owner` | `staff` |
+| --- | --- | --- | --- |
+| события, записи, гости, партии, результаты, баллы, посты, роли | да | да | да |
+| `/api/targets`, управление `staff` и токенами | да (нужно боту и тестам) | да | 403 |
+| `/api/outbox/*` | да | да | 403 |
+
+Каждый мутирующий вызов пишет `audit_log` в той же транзакции; отказ в правах
+тоже пишется (`action='access.denied'`, `payload.min_role`) — включая случай
+«чужой `X-Actor-Tg-Id` при staff-токене»: права остаются staff, в аудите автор
+заголовка.
+
+| Метод и путь | Что делает |
+| --- | --- |
+| `GET /api/staff`, `POST /api/staff`, `PATCH /api/staff/{tg_id}` | список, create-or-update и точечная правка сотрудника (owner) |
+| `GET /api/tokens`, `POST /api/tokens`, `DELETE /api/tokens/{id}` | токены без секрета, выпуск (открытый токен — только в ответе 201) и отзыв (owner) |
+
+Токен выпускается утилитой (в контейнере `api`):
+
+```bash
+docker compose exec -T api python -m app.tokens create --role staff --label "Ира" --tg-id 123456789
+# токен печатается один раз; в БД только SHA-256
+docker compose exec -T api python -m app.tokens list
+docker compose exec -T api python -m app.tokens revoke --id 3
+```
+
+Клиент человека:
+
+```bash
+curl -sS -H "X-Api-Token: $MAFIA_API_TOKEN" http://127.0.0.1:8080/api/events
+curl -sS -H "X-Api-Token: $MAFIA_API_TOKEN" -H "X-Actor-Tg-Id: 123456789" \
+  -H "Content-Type: application/json" -d '{...}' http://127.0.0.1:8080/api/events
+```
 
 ### Учёт партий (`0005_accounting`)
 
@@ -243,6 +314,105 @@ curl -sS -H "X-Admin-Token: $TOKEN" \
 `Ведущие: …`), нумерованные списки столов с пустыми местами и призыв из
 `events.cta_text`. Лимит 4000 символов, при переполнении — «…и ещё N».
 Эталон стиля — `tests/fixtures/club_style.txt`, golden-тест сравнивает рендер с ним.
+
+### Контент-посты (`0007_content_posts`)
+
+Пост свободным текстом — без шаблона и рендера: текст уходит в канал ровно таким,
+каким пришёл (лимит 4000 символов). Хранится в `content_posts` (`event_id`
+необязателен, `author_tg_id` фиксируется, `status` — `published`/`deleted`,
+`publication_id` — строка `publications` с `kind='content'`).
+
+| Метод | Что делает |
+| --- | --- |
+| `POST /api/posts` | `{target_id, text, event_id?, author_tg_id?, cover_media_id?}` → строка `content_posts` + публикация + `outbox(kind='content')`; 201 |
+| `PUT /api/posts/{id}` | `{text}` → правка сообщения через `outbox` с окном склейки 0.3 с; повторные PUT до отправки схлопываются в одну строку |
+| `DELETE /api/posts/{id}` | `status='deleted'` + `outbox(kind='content_delete')`; идемпотентно — повторный DELETE отдаёт 200 и второй строки не создаёт |
+| `GET /api/posts?from&to&author_tg_id` | список с `author {tg_id, name}` и `link` вида `https://t.me/<username>/<message_id>` |
+
+Одинаковые тексты — разные посты: дедупликации по содержимому нет. `author_tg_id`
+можно не передавать — тогда автором становится актор из `X-Actor-Tg-Id` (или
+владелец токена): это путь для инструментов, у которых параметра `author` нет
+вообще. Если пост снимают до отправки, неотправленная строка `content` помечается `failed`
+(«отменено: пост снят до отправки»), чтобы бот не прислал пост после снятия.
+Если сообщение уже удалили в канале руками, правка не воскрешает пост: строка
+закрывается. Все мутации пишут `audit_log` с `action='create'|'update'|'delete'`
+и `actor_tg_id`; авторство берётся из `X-Actor-Tg-Id`/владельца токена, а без них
+— из `author_tg_id` поста (иначе запись осталась бы без актора).
+
+```bash
+curl -sS -H "X-Admin-Token: $TOKEN" -H "X-Actor-Tg-Id: 111111111" \
+  -H 'Content-Type: application/json' \
+  -d '{"target_id":22,"text":"Пятница, 20:00 — собираемся","author_tg_id":111111111}' \
+  http://127.0.0.1:8080/api/posts
+# -> 201 {"id":53,"status":"published","publication_id":365,"message_id":null,...}
+```
+
+Живой замер на `@drani4ak_test_chennel`: POST → сообщение в канале за 0.7–1.2 с,
+`publications.message_id` и `content_posts.publication_id` заполнены; PUT → текст
+в канале 1.95 с (правило ≤3 с); DELETE → сообщение удалено, повторный DELETE 200.
+
+### Обложки (`0009_media`)
+
+Файл обложки лежит на диске, в БД — только метаданные: `media` (`sha256 CHAR(64)`
+UNIQUE, `path` TEXT, `content_type` TEXT, `size_bytes`, `created_at`). Путь —
+`MEDIA_ROOT/YYYY/MM/<sha256>.<ext>`; в `media.path` хранится относительная часть,
+поэтому api и bot видят один и тот же файл через общий том `media`.
+
+| Метод | Что делает |
+| --- | --- |
+| `POST /api/media` | multipart `file`; формат по магическим байтам (JPEG/PNG/WebP, иначе 415), размер `(0, MEDIA_MAX_BYTES]` — по умолчанию 10485760 байт (10 МиБ), иначе 413; ответ `MediaOut {id, sha256, content_type, size_bytes, url}` |
+| `GET /api/media/{id}` | байты с `content_type` из строки и `Cache-Control: public, max-age=31536000, immutable`; 404 — нет строки или файла |
+| `POST /api/events/{id}/cover` | загрузить файл и поставить обложку события (только `draft`; иначе 409) |
+| `DELETE /api/events/{id}/cover` | снять обложку (только `draft`; иначе 409), идемпотентно |
+
+Дедупликация — по `sha256`: повторная загрузка тех же байтов возвращает
+существующую строку, второго файла на диске не появляется. Имя файла и
+`Content-Type` запроса не учитываются: `cover.pdf` с PNG внутри примется как PNG,
+а настоящий PDF под именем `cover.png` — 415.
+
+Обложка события отдаётся в `EventOut`/`EventDetail` полем `cover: MediaOut|null`,
+обложка поста — в `ContentPostOut.cover`. У события обложку можно менять только в
+статусе `draft`: у опубликованного `POST`/`DELETE /api/events/{id}/cover` отвечают
+409 «обложку опубликованного события не меняем» — защита от подмены картинки уже
+вышедшего поста. Обе операции пишут `audit_log` (`upload_cover` / `delete_cover`,
+`object_type='event'`).
+
+При публикации (`publish_event`, правка поста «участники», контент-пост) в payload
+строки outbox добавляется:
+
+```json
+"photo": {"media_id": 29, "path": "2026/12/a4bc….png"}
+```
+
+Ключ `text` не меняется. Бот читает файл как `Path(MEDIA_ROOT, path)` и выбирает
+режим по длине текста:
+
+* текст умещается в подпись Telegram (≤1024 единицы UTF-16, эмодзи считаются
+  двойными) — бот отправляет **фото с подписью**, кнопка «Записаться» (для анонса)
+  висит на фото;
+* текст длиннее — бот отправляет **два сообщения**: фото без подписи, следом текст
+  с кнопкой; правки текста идут в текстовое сообщение, фото не трогается;
+* если текст вырос и больше не влезает в подпись, бот переходит из режима подписи в
+  раздельный: новое фото без подписи и кнопки + новое текстовое сообщение с кнопкой,
+  старое сообщение удаляется; при снятии контент-поста удаляются оба сообщения.
+
+Номер фото-сообщения бот возвращает в `POST /api/outbox/{id}/done` полем
+`photo_message_id`: оно пишется в `publications.photo_message_id` и в payload рядом
+с `message_id`; при снятии контент-поста номер едет в payload `content_delete`,
+чтобы бот удалил оба сообщения. Если файла обложки нет на диске, строка outbox
+становится `failed` с текстом ошибки, а поллер продолжает работу.
+
+**Обложку контент-поста правкой не меняем.** `POST /api/posts` принимает
+`cover_media_id`, а `PUT /api/posts/{id}` — только текст: если в теле есть
+`cover_media_id` (даже `null`), ответ 422 «обложку поста правкой не меняем:
+cover_media_id задаётся только при создании поста». Так нет пути молча подменить
+фото уже опубликованного поста.
+
+```bash
+docker compose exec -T api curl -sS -H "X-Admin-Token: $ADMIN_API_TOKEN" \
+  -F "file=@/tmp/cover.png" http://127.0.0.1:8080/api/media
+# -> 201 {"id":29,"sha256":"a4bc…","content_type":"image/png","size_bytes":70,"url":"/api/media/29"}
+```
 
 ## Бот (срез A)
 

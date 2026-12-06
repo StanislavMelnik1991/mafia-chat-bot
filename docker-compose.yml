@@ -32,6 +32,11 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
       SITE_TZ: ${SITE_TZ:-Europe/Moscow}
+      MEDIA_ROOT: /data/media
+      MEDIA_MAX_BYTES: ${MEDIA_MAX_BYTES:-10485760}
+    volumes:
+      # Обложки: общий том с ботом, файлы переживают пересборку контейнеров.
+      - media:/data/media
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     healthcheck:
@@ -64,6 +69,11 @@ services:
       # Период outbox-поллера: с окном склейки 1.5 с даёт правку поста ≤3 с.
       OUTBOX_INTERVAL_SECONDS: ${OUTBOX_INTERVAL_SECONDS:-1.0}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Обложки: тот же том, что у api, и тот же корень — бот читает файл по media.path.
+      MEDIA_ROOT: /data/media
+      MEDIA_MAX_BYTES: ${MEDIA_MAX_BYTES:-10485760}
+    volumes:
+      - media:/data/media
     healthcheck:
       test:
         - CMD
@@ -77,3 +87,4 @@ services:
 
 volumes:
   pgdata:
+  media:

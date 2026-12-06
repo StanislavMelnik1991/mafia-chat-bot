@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     log_level: str = "info"
     admin_api_token: str = ""
     site_tz: str = "Europe/Moscow"
+    # Медиа-хранилище: корень на диске (общий том api и bot) и предел размера файла.
+    media_root: str = "/data/media"
+    media_max_bytes: int = 10485760
 
 
 settings = Settings()

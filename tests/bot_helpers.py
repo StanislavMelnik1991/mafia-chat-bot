@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Coroutine
+from email.parser import BytesParser
+from email.policy import default as email_policy
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -191,6 +193,19 @@ def sent_texts(route: respx.Route) -> list[str]:
 def json_body(call: respx.models.Call) -> dict[str, Any]:
     body = json.loads(call.request.content.decode() or "{}")
     return body if isinstance(body, dict) else {}
+
+
+def multipart(call: respx.models.Call) -> dict[str, Any]:
+    """Поля multipart-запроса к Telegram: текстовые и файл (значения — байты)."""
+    content_type = call.request.headers.get("content-type", "")
+    raw = b"Content-Type: " + content_type.encode() + b"\r\n\r\n" + call.request.content
+    message = BytesParser(policy=email_policy).parsebytes(raw)
+    fields: dict[str, Any] = {}
+    for part in message.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if isinstance(name, str) and name:
+            fields[name] = part.get_payload(decode=True)
+    return fields
 
 
 UsernameProvider = Callable[[], Coroutine[Any, Any, str]]

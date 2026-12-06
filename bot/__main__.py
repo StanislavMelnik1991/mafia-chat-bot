@@ -75,6 +75,7 @@ async def run() -> None:
             interval=settings.outbox_interval_seconds,
             limit=settings.outbox_limit,
             heartbeat_path=HEARTBEAT_PATH,
+            media_root=settings.media_root,
         )
     )
     log.info(
@@ -84,7 +85,12 @@ async def run() -> None:
     try:
         while True:
             try:
-                await dispatcher.start_polling(bot, handle_signals=False)
+                # close_bot_session=False: сессия общая с outbox-циклом, а
+                # start_polling закрывает её при остановке — после сетевого сбоя
+                # повторный запуск падал на «client has been closed» и глушил outbox.
+                await dispatcher.start_polling(
+                    bot, handle_signals=False, close_bot_session=False
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - падение Telegram не убивает сервис

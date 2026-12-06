@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy import (
     ARRAY,
+    CHAR,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -36,10 +37,21 @@ PLAYER_KINDS = ("registered", "guest")
 PLAYER_STATUSES = ("provisional", "active")
 REGISTRATION_STATUSES = ("registered", "cancelled")
 REGISTRATION_SOURCES = ("bot_dm", "admin", "guest", "anonymous")
-PUBLICATION_KINDS = ("announce", "players")
+PUBLICATION_KINDS = ("announce", "players", "content")
+CONTENT_POST_STATUSES = ("published", "deleted")
+# Обложки: что принимаем и в каком виде храним. Формат определяется по магическим
+# байтам, поэтому список — ровно эти три типа (см. services.sniff_media).
+MEDIA_CONTENT_TYPES = ("image/jpeg", "image/png", "image/webp")
+# Предел размера файла зашит и в CHECK таблицы media, и в настройку MEDIA_MAX_BYTES.
+MEDIA_SIZE_LIMIT = 10485760
+# kind в outbox: announce/players — посты события, content — свободный текст,
+# content_delete — снятие контент-поста (сообщение удаляется в канале).
+OUTBOX_KINDS = ("announce", "players", "content", "content_delete")
 OUTBOX_STATUSES = ("pending", "sent", "failed")
 GAME_STATUSES = ("draft", "played")
 TEAM_RESULTS = ("win", "lose", "na")
+STAFF_ROLES = ("owner", "staff")
+AUDIT_ROLES = ("service", "owner", "staff")
 
 
 class Target(Base):
@@ -70,6 +82,43 @@ class Target(Base):
     )
 
 
+class Media(Base):
+    """Загруженный файл обложки: содержимое на диске, здесь — метаданные и путь.
+
+    ``path`` — путь относительно ``settings.media_root`` (``YYYY/MM/<sha256>.<ext>``):
+    у api и bot один и тот же том, поэтому абсолютный корень в БД не хранится.
+    ``sha256`` UNIQUE — дедупликация: повторная загрузка тех же байтов
+    возвращает эту же строку и не кладёт второй файл.
+    """
+
+    __tablename__ = "media"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[str] = mapped_column(Text, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    @property
+    def url(self) -> str:
+        """Ссылка на скачивание: её отдают MediaOut и админка."""
+        return f"/api/media/{self.id}"
+
+    __table_args__ = (
+        CheckConstraint(
+            "content_type IN ('image/jpeg', 'image/png', 'image/webp')",
+            name="ck_media_content_type",
+        ),
+        CheckConstraint(
+            "size_bytes > 0 AND size_bytes <= 10485760", name="ck_media_size_bytes"
+        ),
+        UniqueConstraint("sha256", name="uq_media_sha256"),
+    )
+
+
 class Event(Base):
     """Событие: турнир или игровой день."""
 
@@ -94,6 +143,10 @@ class Event(Base):
         String(32), nullable=False, server_default=text("'draft'")
     )
     notes: Mapped[str | None] = mapped_column(String(2000))
+    # Обложка события: файл в media. Менять можно только у draft (см. services).
+    cover_media_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("media.id")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
     )
@@ -105,6 +158,7 @@ class Event(Base):
         back_populates="event", cascade="all, delete-orphan"
     )
     publications: Mapped[list["Publication"]] = relationship(back_populates="event")
+    cover: Mapped["Media | None"] = relationship(lazy="raise_on_sql")
 
     __table_args__ = (
         CheckConstraint("kind IN ('tournament', 'game_day')", name="ck_events_kind"),
@@ -244,6 +298,8 @@ class Publication(Base):
     )
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
     message_id: Mapped[int | None] = mapped_column(BigInteger)
+    # Номер фото-сообщения, когда фото ушло отдельно от текста (подпись не влезла).
+    photo_message_id: Mapped[int | None] = mapped_column(BigInteger)
     thread_id: Mapped[int | None] = mapped_column(BigInteger)
     rendered_hash: Mapped[str | None] = mapped_column(String(64))
     updated_at: Mapped[datetime] = mapped_column(
@@ -258,6 +314,62 @@ class Publication(Base):
         UniqueConstraint(
             "event_id", "target_id", "kind", name="uq_publications_event_target_kind"
         ),
+    )
+
+
+class ContentPost(Base):
+    """Пост свободным текстом: без шаблона, автор фиксируется, статус — published/deleted.
+
+    ``event_id`` необязателен: пост может быть про событие, а может быть просто
+    объявлением. В Telegram пост живёт как ``publications`` с ``kind='content'``
+    и ``event_id IS NULL`` — ссылка на неё в ``publication_id``. ``message_id``
+    появляется после отправки через outbox, поэтому ``publication_id`` заполняется
+    сразу, а номер сообщения — по факту ``outbox/done``.
+    """
+
+    __tablename__ = "content_posts"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    event_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("events.id", ondelete="SET NULL")
+    )
+    target_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("targets.id", ondelete="CASCADE"), nullable=False
+    )
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    author_tg_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # Колонка ``text`` перекрывает импортированный ``text()`` в теле класса, поэтому
+    # server_default задан строками: SQLAlchemy подставляет их как текст SQL.
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default="'published'"
+    )
+    publication_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("publications.id", ondelete="SET NULL"), unique=True
+    )
+    # Обложка поста: ставится только при создании, правкой не меняется.
+    cover_media_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("media.id")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default="clock_timestamp()"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default="clock_timestamp()"
+    )
+
+    target: Mapped["Target"] = relationship()
+    publication: Mapped["Publication | None"] = relationship()
+    cover: Mapped["Media | None"] = relationship(lazy="raise_on_sql")
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('published', 'deleted')", name="ck_content_posts_status"
+        ),
+        CheckConstraint("char_length(text) > 0", name="ck_content_posts_text_nonempty"),
+        CheckConstraint("char_length(text) <= 4000", name="ck_content_posts_text_length"),
+        Index("ix_content_posts_target_id", "target_id"),
+        Index("ix_content_posts_author_created", "author_tg_id", "created_at"),
+        Index("ix_content_posts_created_at", "created_at"),
     )
 
 
@@ -393,4 +505,89 @@ class GameParticipant(Base):
             "game_id", "registration_id", name="uq_game_participants_game_registration"
         ),
         Index("ix_game_participants_game_id", "game_id"),
+    )
+
+
+class Staff(Base):
+    """Сотрудник клуба: человек с tg_id, именем и ролью owner|staff."""
+
+    __tablename__ = "staff"
+
+    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+
+    tokens: Mapped[list["ApiToken"]] = relationship(
+        back_populates="staff", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        CheckConstraint("role IN ('owner', 'staff')", name="ck_staff_role"),
+        CheckConstraint("length(btrim(name)) > 0", name="ck_staff_name"),
+    )
+
+
+class ApiToken(Base):
+    """Токен сотрудника: в БД только SHA-256, сам токен показывается один раз.
+
+    ``staff_id`` NULL — токен не привязан к человеку; права всё равно берутся
+    из ``role``. Отзыв — ``revoked_at``, строку не удаляем ради истории.
+    """
+
+    __tablename__ = "api_tokens"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    token_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    staff_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("staff.tg_id", ondelete="CASCADE")
+    )
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    label: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    staff: Mapped[Staff | None] = relationship(back_populates="tokens")
+
+    __table_args__ = (
+        CheckConstraint("role IN ('owner', 'staff')", name="ck_api_tokens_role"),
+        CheckConstraint("length(btrim(label)) > 0", name="ck_api_tokens_label"),
+        UniqueConstraint("token_sha256", name="uq_api_tokens_token_sha256"),
+        Index("ix_api_tokens_staff_id", "staff_id"),
+    )
+
+
+class AuditLog(Base):
+    """Аудит: кто (роль и tg_id) что сделал с каким объектом.
+
+    ``actor_tg_id`` — авторство из ``X-Actor-Tg-Id`` (или tg_id владельца
+    токена), у сервисного токена обычно NULL. Внешнего ключа на staff нет:
+    запись должна переживать удаление сотрудника.
+    """
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+    actor_tg_id: Mapped[int | None] = mapped_column(BigInteger)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    object_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    object_id: Mapped[str | None] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+
+    __table_args__ = (
+        Index("ix_audit_log_at", "at"),
+        Index("ix_audit_log_actor_tg_id", "actor_tg_id"),
     )
