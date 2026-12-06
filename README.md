@@ -89,6 +89,7 @@
 | `bot/` | публичный бот: aiogram 3, httpx-клиент API, outbox-поллер (`python -m bot`) |
 | `tests/` | pytest: health, API домена и расписания, ограничения схемы, рендер, ники, бот на respx-моках |
 | `docs/runbook.md` | операционка: поднять, создать событие, очередь, откат, 401/403 Telegram |
+| `docs/admin-contour.md` | эксплуатация админ-контура: добавить сотрудника (пейринг), выпуск и отзыв токена, публикация и откат поста, матрица прав |
 | `.github/workflows/ci.yml` | CI: ruff + alembic + pytest на postgres-сервисе |
 
 ## Быстрый старт

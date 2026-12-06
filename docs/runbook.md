@@ -311,6 +311,10 @@ docker compose exec -T api ruff check .
 (не MCP): инструменты исполняются в процессе gateway и поэтому видят сессию
 (`gateway.session_context`), откуда берут tg_id автора.
 
+Эксплуатация контура — добавление сотрудника (пейринг), выпуск и отзыв токена,
+публикация и откат поста, матрица прав staff/owner/service — в
+[`docs/admin-contour.md`](admin-contour.md).
+
 ### 17.1. Что даёт плагин
 
 | Инструмент | Что делает | API |
