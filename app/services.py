@@ -1119,6 +1119,10 @@ async def update_content_post(
         0, 0, 0, 0, 0, 0, CONTENT_EDIT_DEBOUNCE_SECONDS
     )
     payload = _content_payload(post, target, message_id, photo_payload(cover))
+    # Режим публикации: если фото ушло отдельным сообщением, бот правит только
+    # текст (editMessageText), иначе — подпись фото (editMessageCaption).
+    if publication is not None and publication.photo_message_id is not None:
+        payload["photo_message_id"] = publication.photo_message_id
     row = await _pending_content_row(session, post.id)
     if row is None:
         row = models.Outbox(

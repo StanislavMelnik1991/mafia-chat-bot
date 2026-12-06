@@ -182,10 +182,17 @@ class ApiClient:
         data = await self._request("GET", "/api/outbox/pending", params={"limit": limit})
         return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
 
-    async def outbox_done(self, outbox_id: int, message_id: int | None) -> None:
+    async def outbox_done(
+        self,
+        outbox_id: int,
+        message_id: int | None,
+        photo_message_id: int | None = None,
+    ) -> None:
         body: dict[str, Any] = {}
         if message_id is not None:
             body["message_id"] = message_id
+        if photo_message_id is not None:
+            body["photo_message_id"] = photo_message_id
         await self._request("POST", f"/api/outbox/{outbox_id}/done", json=body)
 
     async def outbox_fail(self, outbox_id: int, error: str) -> None:

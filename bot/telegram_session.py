@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import mimetypes
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any, cast
 
 import httpx
@@ -16,8 +18,28 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import TelegramMethod
 from aiogram.methods.base import TelegramType
+from aiogram.types import BufferedInputFile, FSInputFile, InputFile
 
 DEFAULT_TELEGRAM_API = "https://api.telegram.org"
+
+
+def read_input_file(value: InputFile) -> tuple[str, bytes, str]:
+    """Файл для multipart-запроса: имя, байты и content-type.
+
+    aiogram отдаёт файлы асинхронным генератором (для aiohttp), а httpx ждёт
+    готовые байты. Обложки маленькие (лимит MEDIA_MAX_BYTES), поэтому читаем их
+    целиком в память.
+    """
+    if isinstance(value, FSInputFile):
+        data = Path(value.path).read_bytes()
+    elif isinstance(value, BufferedInputFile):
+        data = value.data
+    else:  # pragma: no cover — других InputFile бот не использует
+        raise NotImplementedError(f"неизвестный тип файла: {type(value).__name__}")
+    filename = value.filename or "file"
+    content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    return filename, data, content_type
+
 
 
 class HttpxSession(BaseSession):
@@ -48,12 +70,15 @@ class HttpxSession(BaseSession):
             if not prepared:
                 continue
             data[key] = prepared
-        if files:
-            raise NotImplementedError("загрузка файлов боту не нужна")
+        uploads = {
+            key: read_input_file(input_file) for key, input_file in files.items()
+        }
 
         request_timeout = self.timeout if timeout is None else timeout
         try:
-            response = await self._client.post(url, data=data, timeout=request_timeout)
+            response = await self._client.post(
+                url, data=data, files=uploads or None, timeout=request_timeout
+            )
         except httpx.TimeoutException as exc:
             raise TelegramNetworkError(
                 method=method, message="Request timeout error"
