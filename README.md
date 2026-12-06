@@ -33,6 +33,11 @@
 * переживать падение `api`: бот не умирает, продолжает поллинг и догоняет
   очередь после подъёма API;
 * рендерить посты на сервере с лимитом 4000 символов («…и ещё N»);
+* отдавать расписание ближайшей недели: `GET /api/events` (окно `from`/`to`,
+  сортировка по старту, `registered` для `tg_id`, публикации с `username`) и
+  команды бота в личке `/games`, `/schedule`, `/игры` — дата, время, формат,
+  ведущие, ссылка `https://t.me/<канал>/<message_id>` и отметка «вы записаны»
+  (без поста — «пост готовится»), пусто — «На ближайшую неделю игр пока нет.»;
 * отвечать в личке: `/start`, `/start e_<id>`, кнопка «Записаться», вопрос о нике,
   гость, `/skip`, «Не смогу» / `/cancel`.
 
@@ -68,9 +73,9 @@
 | `app/security.py` | проверка `X-Admin-Token` против `ADMIN_API_TOKEN` |
 | `app/db.py` | async-движок SQLAlchemy 2 + asyncpg, `Base`, `check_db()` |
 | `app/config.py` | настройки из переменных окружения (pydantic-settings) |
-| `migrations/` | Alembic: `0001_initial`, `0002_domain`, `0003_club_style` |
+| `migrations/` | Alembic: `0001_initial`, `0002_domain`, `0003_club_style`, `0004_target_username` |
 | `bot/` | публичный бот: aiogram 3, httpx-клиент API, outbox-поллер (`python -m bot`) |
-| `tests/` | pytest: health, API домена, ограничения схемы, рендер, ники, бот на respx-моках |
+| `tests/` | pytest: health, API домена и расписания, ограничения схемы, рендер, ники, бот на respx-моках |
 | `docs/runbook.md` | операционка: поднять, создать событие, очередь, откат, 401/403 Telegram |
 | `.github/workflows/ci.yml` | CI: ruff + alembic + pytest на postgres-сервисе |
 
@@ -114,7 +119,7 @@ make revision m="add events"   # новая пустая ревизия
 
 | Таблица | Назначение |
 | --- | --- |
-| `targets` | куда публикуем: канал/группа, `chat_id`, ветка форума, привязанный чат |
+| `targets` | куда публикуем: канал/группа, `chat_id`, `username` канала (для ссылок), ветка форума, привязанный чат |
 | `events` | турнир или игровой день: формат, старт/конец, ведущие, столы (`tables_count`, `capacity`), призыв, статус |
 | `players` | зарегистрированные (`tg_id`, `nick_slug`) и гости (`kind=guest`) |
 | `registrations` | участие в событии: игрок, гость или аноним («Аноним N»), `table_no`, `arrival_time`, отмена — статусом |
@@ -131,8 +136,10 @@ make revision m="add events"   # новая пустая ревизия
 
 | Метод и путь | Что делает |
 | --- | --- |
-| `POST /api/targets`, `GET /api/targets` | цели публикации (нужны для `publish`) |
+| `POST /api/targets`, `GET /api/targets` | цели публикации (нужны для `publish`); `username` канала — для ссылок в расписании |
+| `PATCH /api/targets/{id}` | уточнить `username` / `title` / `is_active` цели |
 | `POST /api/events` | создать событие (201); `starts_at` в будущем, `capacity > 0`, `tables_count >= 1`, `table_capacities` = длина `tables_count` |
+| `GET /api/events?from=&to=&tg_id=&status=` | расписание окна (`from=now`, `to=from+7 дней`, `limit=20`): `starts_at ASC`, флаг `registered` для `tg_id`, публикации с `message_id` и `username` |
 | `GET /api/events/{id}` | событие + строки публикаций |
 | `POST /api/events/{id}/publish` | `{target_id}`: одна публикация `players` + outbox, статус `published` (202) |
 | `POST /api/events/{id}/registrations` | запись игрока/гостя/анонима с `table_no` и `arrival_time` (201, повторно — 200) |
@@ -173,8 +180,12 @@ make revision m="add events"   # новая пустая ревизия
 `TELEGRAM_PUBLIC_BOT_TOKEN`, `ADMIN_API_TOKEN`, `API_BASE_URL=http://api:8080`,
 `APP_TZ=Europe/Minsk` (опционально `TELEGRAM_PUBLIC_BOT_USERNAME`).
 
-* `/start` в личке — приветствие; `/start e_<id>` (deep-link из поста) — карточка
-  события с кнопкой «Записаться»;
+* `/start` в личке — приветствие (в нём «Расписание — /games»); `/start e_<id>`
+  (deep-link из поста) — карточка события с кнопкой «Записаться»;
+* `/games`, `/schedule`, `/игры` в личке — расписание ближайшей недели: строка
+  события (`12.12, суббота 18:30-23:30 — Полуспорт, ведущие: А, Б`), под ней
+  ссылка на пост и «· вы записаны» для записавшегося игрока (без `message_id` —
+  «пост готовится»); больше 10 событий — первые 10 и «…и ещё N»;
 * кнопка «Записаться»: известного по `tg_id` игрока API возвращает идемпотентно
   (200) — бот отвечает «Вы уже записаны, место N»; нового спрашивает ник или имя
   и записывает; затем «Во сколько будете? Пришлите время или /skip» (PATCH

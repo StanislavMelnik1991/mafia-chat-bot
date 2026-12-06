@@ -4,6 +4,7 @@
 Все роуты ниже доступны только с ним.
 """
 
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -26,8 +27,12 @@ from app.schemas import (
     RegistrationIn,
     RegistrationOut,
     RegistrationPatchIn,
+    ScheduleEventOut,
+    ScheduleOut,
+    SchedulePublicationOut,
     TargetCreate,
     TargetOut,
+    TargetPatch,
 )
 from app.security import require_admin
 
@@ -38,6 +43,43 @@ router = APIRouter(prefix="/api", dependencies=[Depends(require_admin)])
 
 def _as_http(exc: services.DomainError) -> HTTPException:
     return HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    """Naive-дату из query считаем UTC — так же трактуется ``starts_at`` события."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def _schedule_event(
+    event: models.Event,
+    registered: bool,
+    publications: list[tuple[models.Publication, str | None]],
+) -> ScheduleEventOut:
+    """Строка расписания: шапка поста, отметка записи и публикации со ссылками."""
+    return ScheduleEventOut(
+        id=event.id,
+        title=event.title,
+        kind=event.kind,
+        format=event.format,
+        starts_at=event.starts_at,
+        ends_at=event.ends_at,
+        venue=event.venue,
+        host_name=event.host_name,
+        status=event.status,
+        registered=registered,
+        publications=[
+            SchedulePublicationOut(
+                target_id=publication.target_id,
+                kind=publication.kind,
+                message_id=publication.message_id,
+                thread_id=publication.thread_id,
+                username=username,
+            )
+            for publication, username in publications
+        ],
+    )
 
 
 def _registration_out(
@@ -66,6 +108,39 @@ async def create_event(data: EventCreate, session: SessionDep) -> models.Event:
     event = await services.create_event(session, data)
     await session.commit()
     return event
+
+
+@router.get("/events", response_model=ScheduleOut)
+async def list_events(
+    session: SessionDep,
+    date_from: Annotated[datetime | None, Query(alias="from")] = None,
+    date_to: Annotated[datetime | None, Query(alias="to")] = None,
+    tg_id: Annotated[int | None, Query()] = None,
+    event_status: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = services.SCHEDULE_DEFAULT_LIMIT,
+) -> ScheduleOut:
+    """Расписание: события окна по возрастанию начала, отметка записи и ссылки.
+
+    По умолчанию окно — неделя от текущего момента: ``from=now``,
+    ``to=from+7 дней``. ``tg_id`` включает отметку ``registered`` (у события есть
+    регистрация этого игрока со статусом ``registered``), ``status`` фильтрует
+    по статусу события (например, ``published``). ``limit`` — 20 по умолчанию.
+    """
+    start = _aware(date_from) or datetime.now(UTC)
+    end = _aware(date_to)
+    if end is None:
+        end = start + timedelta(days=services.SCHEDULE_DEFAULT_DAYS)
+    if end < start:
+        raise HTTPException(status_code=422, detail="to должен быть позже from")
+    rows = await services.events_window(
+        session,
+        starts_from=start,
+        starts_to=end,
+        tg_id=tg_id,
+        status=event_status,
+        limit=limit,
+    )
+    return ScheduleOut(items=[_schedule_event(*row) for row in rows])
 
 
 @router.get("/events/{event_id}", response_model=EventDetail)
@@ -252,10 +327,33 @@ async def create_target(data: TargetCreate, session: SessionDep) -> models.Targe
         chat_id=data.chat_id,
         type=data.type,
         title=data.title,
+        username=data.username,
         topic_id=data.topic_id,
         linked_chat_id=data.linked_chat_id,
     )
     session.add(target)
+    await session.commit()
+    return target
+
+
+@router.patch("/targets/{target_id}", response_model=TargetOut)
+async def update_target(
+    target_id: int, data: TargetPatch, session: SessionDep
+) -> models.Target:
+    """Уточнить цель: username канала (для ссылок в расписании), название, активность.
+
+    Явно переданный ``username: null`` очищает поле; отсутствие ключа его не трогает.
+    """
+    try:
+        target = await services.get_target(session, target_id)
+    except services.DomainError as exc:
+        raise _as_http(exc) from exc
+    if data.title is not None:
+        target.title = data.title.strip()
+    if data.is_active is not None:
+        target.is_active = data.is_active
+    if "username" in data.model_fields_set:
+        target.username = data.username
     await session.commit()
     return target
 

@@ -10,7 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import models
 from app.main import app
-from tests.conftest import create_event, create_target, register, unique_tg_id, unique_title
+from tests.conftest import (
+    create_event,
+    create_target,
+    register,
+    unique_nick,
+    unique_tg_id,
+    unique_title,
+)
 
 
 async def _count(session: AsyncSession, model: type, *where: object) -> int:
@@ -235,6 +242,8 @@ async def test_explicit_nick_updates_display_after_name_hint(
     """Сначала name из Telegram, затем явный ник: в посте должен быть ник."""
     event = await create_event(client)
     tg_id = unique_tg_id()
+    # Ник уникален в прогоне: в БД живут и настоящие игроки канала.
+    nick = unique_nick("Драничак")
     hint = await register(
         client, event["id"], player={"tg_id": tg_id, "name": "Иван Петров"}, kind="registered"
     )
@@ -242,12 +251,15 @@ async def test_explicit_nick_updates_display_after_name_hint(
     assert hint.json()["display"] == "Иван Петров"
 
     named = await register(
-        client, event["id"], player={"tg_id": tg_id, "nick": "Драничак"}, kind="registered"
+        client,
+        event["id"],
+        player={"tg_id": tg_id, "nick": nick},
+        kind="registered",
     )
     assert named.status_code == 200, named.text
 
     participants = (await client.get(f"/api/events/{event['id']}/participants")).json()
-    assert [item["display"] for item in participants["items"]] == ["Драничак"]
+    assert [item["display"] for item in participants["items"]] == [nick]
 
 
 async def test_players_outbox_attempts_reset_on_new_registration(
@@ -280,10 +292,13 @@ async def test_players_outbox_attempts_reset_on_new_registration(
 
 async def test_nick_slug_uniqueness_via_api(client: httpx.AsyncClient) -> None:
     event = await create_event(client)
+    # Уникальный ник в прогоне: «Драничак» уже занят живым игроком канала.
+    nick = unique_nick("Драничак")
+    alias = "Drani4ak" + nick[len("Драничак") :]
     first = await register(
         client,
         event["id"],
-        player={"tg_id": unique_tg_id(), "nick": "Драничак"},
+        player={"tg_id": unique_tg_id(), "nick": nick},
         kind="registered",
     )
     assert first.status_code == 201, first.text
@@ -291,7 +306,7 @@ async def test_nick_slug_uniqueness_via_api(client: httpx.AsyncClient) -> None:
     collision = await register(
         client,
         event["id"],
-        player={"tg_id": unique_tg_id(), "nick": "Drani4ak"},
+        player={"tg_id": unique_tg_id(), "nick": alias},
         kind="registered",
     )
     assert collision.status_code == 409

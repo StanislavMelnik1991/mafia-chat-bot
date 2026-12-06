@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -174,6 +176,74 @@ async def publications_of(session: AsyncSession, event_id: int) -> list[models.P
         .order_by(models.Publication.kind, models.Publication.target_id)
     )
     return list((await session.execute(stmt)).scalars().all())
+
+
+# --------------------------------------------------------------------------- #
+# Расписание игрока: события окна, отметка записи, публикации со ссылками
+# --------------------------------------------------------------------------- #
+
+SCHEDULE_DEFAULT_DAYS = 7
+SCHEDULE_DEFAULT_LIMIT = 20
+
+
+async def events_window(
+    session: AsyncSession,
+    *,
+    starts_from: datetime,
+    starts_to: datetime,
+    tg_id: int | None = None,
+    status: str | None = None,
+    limit: int = SCHEDULE_DEFAULT_LIMIT,
+) -> list[tuple[models.Event, bool, list[tuple[models.Publication, str | None]]]]:
+    """События окна ``[starts_from, starts_to]`` по возрастанию начала.
+
+    Для каждого события отдаёт тройку: событие, отметку «игрок записан» (по
+    регистрации со status='registered' для ``tg_id``) и публикации вместе с
+    username цели — из них бот строит ссылку на пост.
+    """
+    stmt = select(models.Event).where(
+        models.Event.starts_at >= starts_from,
+        models.Event.starts_at <= starts_to,
+    )
+    if status is not None:
+        stmt = stmt.where(models.Event.status == status)
+    stmt = stmt.order_by(models.Event.starts_at, models.Event.id).limit(limit)
+    events = list((await session.execute(stmt)).scalars().all())
+    if not events:
+        return []
+
+    event_ids = [event.id for event in events]
+
+    registered_ids: set[int] = set()
+    if tg_id is not None:
+        rows = await session.execute(
+            select(models.Registration.event_id)
+            .join(models.Player, models.Registration.player_id == models.Player.id)
+            .where(
+                models.Registration.event_id.in_(event_ids),
+                models.Player.tg_id == tg_id,
+                models.Registration.status == "registered",
+            )
+        )
+        registered_ids = {int(event_id) for event_id in rows.scalars()}
+
+    publications: dict[int, list[tuple[models.Publication, str | None]]] = defaultdict(list)
+    pub_rows = await session.execute(
+        select(models.Publication, models.Target.username)
+        .outerjoin(models.Target, models.Publication.target_id == models.Target.id)
+        .where(models.Publication.event_id.in_(event_ids))
+        .order_by(
+            models.Publication.event_id,
+            models.Publication.kind,
+            models.Publication.target_id,
+        )
+    )
+    for publication, username in pub_rows:
+        publications[publication.event_id].append((publication, username))
+
+    return [
+        (event, event.id in registered_ids, publications[event.id]) for event in events
+    ]
 
 
 async def render_players_post(session: AsyncSession, event: models.Event) -> str:

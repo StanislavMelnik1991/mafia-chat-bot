@@ -47,6 +47,9 @@ class Target(Base):
     chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
     type: Mapped[str] = mapped_column(String(16), nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Публичный username канала без «@»: из него строится ссылка на пост в личке.
+    # У групп и приватных чатов username нет — остаётся NULL.
+    username: Mapped[str | None] = mapped_column(String(64))
     topic_id: Mapped[int | None] = mapped_column(BigInteger)
     linked_chat_id: Mapped[int | None] = mapped_column(BigInteger)
     is_active: Mapped[bool] = mapped_column(

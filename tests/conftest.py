@@ -107,6 +107,11 @@ def unique_tg_id() -> int:
     return TEST_TG_FLOOR + uuid.uuid4().int % 1_000_000_000
 
 
+def unique_nick(prefix: str = "pytest") -> str:
+    """Ник, свободный от живых данных канала: slug уникален в пределах прогона."""
+    return f"{prefix}{uuid.uuid4().hex[:6]}"
+
+
 def unique_chat_id() -> int:
     return TEST_CHAT_CEILING - uuid.uuid4().int % 1_000_000_000
 

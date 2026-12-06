@@ -64,6 +64,32 @@ class ApiClient:
         data = await self._request("GET", f"/api/events/{event_id}")
         return data if isinstance(data, dict) else {}
 
+    async def schedule(
+        self,
+        *,
+        tg_id: int | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        status: str | None = "published",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Расписание событий окна: ``GET /api/events`` с отметкой записи.
+
+        ``limit=100`` — потолок API, чтобы «…и ещё N» в личке считалось от
+        настоящего числа событий, а не обрезалось дефолтными 20.
+        """
+        params: dict[str, Any] = {"limit": limit}
+        if tg_id is not None:
+            params["tg_id"] = tg_id
+        if date_from is not None:
+            params["from"] = date_from
+        if date_to is not None:
+            params["to"] = date_to
+        if status is not None:
+            params["status"] = status
+        data = await self._request("GET", "/api/events", params=params)
+        return data if isinstance(data, dict) else {}
+
     async def get_participants(self, event_id: int) -> dict[str, Any]:
         data = await self._request("GET", f"/api/events/{event_id}/participants")
         return data if isinstance(data, dict) else {}

@@ -14,6 +14,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from bot.api import ApiClient, ApiError
 from bot.config import Settings
+from bot.schedule import schedule_text
 from bot.texts import (
     ALREADY_REGISTERED,
     API_UNAVAILABLE,
@@ -47,6 +48,8 @@ log = logging.getLogger("bot.handlers")
 
 CANCEL_WORDS = ("не смогу", "не смогу прийти", "отмена")
 DEEP_LINK_RE = re.compile(r"e_(\d+)")
+# Команды расписания: английские варианты и русская раскладка.
+SCHEDULE_COMMANDS = ("games", "schedule", "игры")
 
 
 class Reg(StatesGroup):
@@ -121,6 +124,21 @@ async def on_start(
         await message.answer(text, reply_markup=join_keyboard(event_id))
     else:
         await message.answer(f"{text}\n\nЗапись сейчас недоступна.")
+
+
+async def on_games(message: Message, api: ApiClient, settings: Settings) -> None:
+    """«/games», «/schedule», «/игры»: расписание недели в личке.
+
+    События берутся из API (окно по умолчанию — неделя от текущего момента),
+    ссылка на пост строится по username канала и message_id публикации.
+    """
+    user = message.from_user
+    try:
+        data = await api.schedule(tg_id=user.id if user is not None else None)
+    except ApiError:
+        await message.answer(API_UNAVAILABLE)
+        return
+    await message.answer(schedule_text(data.get("items"), settings.app_tz))
 
 
 async def on_join(callback: CallbackQuery, state: FSMContext, api: ApiClient) -> None:
@@ -387,6 +405,13 @@ def build_router() -> Router:
     """Свежий роутер на каждый Dispatcher (aiogram запрещает переиспользование)."""
     router = Router(name="public")
     router.message.register(on_start, CommandStart())
+    # Расписание — только в личке; регистрируем до шагов записи, чтобы команда
+    # не попадала в обработчик «пришлите имя».
+    router.message.register(
+        on_games,
+        Command(*SCHEDULE_COMMANDS, ignore_case=True),
+        F.chat.type == "private",
+    )
     router.callback_query.register(on_join, F.data.startswith("join:"))
     router.message.register(on_time_skip, Reg.waiting_time, Command("skip"))
     router.message.register(on_guest_time_skip, Reg.waiting_guest_time, Command("skip"))

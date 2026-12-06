@@ -12,6 +12,19 @@ RegistrationKind = Literal["registered", "guest", "anonymous"]
 RegistrationSource = Literal["bot_dm", "admin", "guest", "anonymous"]
 
 ARRIVAL_TIME_RE = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{2,63}$")
+
+
+def normalize_username(value: str | None) -> str | None:
+    """Username канала без «@» и пробелов; пустая строка — это NULL."""
+    if value is None:
+        return None
+    cleaned = str(value).strip().lstrip("@").strip()
+    if not cleaned:
+        return None
+    if not USERNAME_RE.fullmatch(cleaned):
+        raise ValueError("username канала: латиница, цифры и _, начинается с буквы")
+    return cleaned
 
 
 class EventCreate(BaseModel):
@@ -218,8 +231,27 @@ class TargetCreate(BaseModel):
     chat_id: int
     type: Literal["channel", "group"]
     title: str = Field(min_length=1, max_length=255)
+    username: str | None = Field(default=None, max_length=64)
     topic_id: int | None = None
     linked_chat_id: int | None = None
+
+    @field_validator("username")
+    @classmethod
+    def _username(cls, value: str | None) -> str | None:
+        return normalize_username(value)
+
+
+class TargetPatch(BaseModel):
+    """Тело PATCH /api/targets/{id}: уточнить username, название или активность."""
+
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    username: str | None = Field(default=None, max_length=64)
+    is_active: bool | None = None
+
+    @field_validator("username")
+    @classmethod
+    def _username(cls, value: str | None) -> str | None:
+        return normalize_username(value)
 
 
 class TargetOut(BaseModel):
@@ -229,10 +261,43 @@ class TargetOut(BaseModel):
     chat_id: int
     type: str
     title: str
+    username: str | None
     topic_id: int | None
     linked_chat_id: int | None
     is_active: bool
     created_at: datetime
+
+
+class SchedulePublicationOut(BaseModel):
+    """Публикация события в терминах расписания: куда и каким сообщением."""
+
+    target_id: int
+    kind: str
+    message_id: int | None
+    thread_id: int | None
+    username: str | None
+
+
+class ScheduleEventOut(BaseModel):
+    """Событие расписания: шапка поста, отметка записи и ссылки на публикации."""
+
+    id: int
+    title: str
+    kind: str
+    format: str
+    starts_at: datetime
+    ends_at: datetime | None
+    venue: str | None
+    host_name: str | None
+    status: str
+    registered: bool = False
+    publications: list[SchedulePublicationOut] = Field(default_factory=list)
+
+
+class ScheduleOut(BaseModel):
+    """Ответ GET /api/events: события ближайшего окна по возрастанию начала."""
+
+    items: list[ScheduleEventOut] = Field(default_factory=list)
 
 
 class OutboxDoneIn(BaseModel):
