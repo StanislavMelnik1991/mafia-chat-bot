@@ -10,7 +10,7 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import User
+from aiogram.types import BotCommand, User
 
 from bot.api import ApiClient
 from bot.config import Settings
@@ -51,6 +51,22 @@ class BotUsername:
         return self._value
 
 
+COMMANDS = (
+    BotCommand(command="start", description="Записаться на игру из анонса"),
+    BotCommand(command="games", description="Ближайшие игры на неделю"),
+    BotCommand(command="stats", description="Моя статистика: игры, победы, роли"),
+    BotCommand(command="cancel", description="Отменить запись"),
+)
+
+
+async def publish_commands(bot: Bot) -> None:
+    """Публикует меню команд в Telegram; сбой не мешает поллингу."""
+    try:
+        await bot.set_my_commands(list(COMMANDS))
+    except Exception as exc:  # noqa: BLE001 - меню не критично для записи
+        log.warning("меню команд не опубликовано: %s", type(exc).__name__)
+
+
 async def run() -> None:
     settings = Settings()
     logging.basicConfig(
@@ -63,6 +79,7 @@ async def run() -> None:
     bot = Bot(token=settings.telegram_public_bot_token, session=HttpxSession())
     api = ApiClient(settings.api_base_url, settings.admin_api_token)
     username = BotUsername(bot, settings.telegram_public_bot_username)
+    await publish_commands(bot)
     dispatcher = Dispatcher(storage=MemoryStorage(), api=api, settings=settings)
     dispatcher.include_router(build_router())
 
