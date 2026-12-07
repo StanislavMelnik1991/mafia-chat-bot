@@ -119,6 +119,8 @@ async def test_stats_default_shows_period_buttons(env: Any) -> None:
         "stats:30",
         "stats:all",
     ]
+    # Экран, а не справка: под периодами всегда есть возврат в меню клуба.
+    assert keyboard[1] == [{"text": "← Назад", "callback_data": "menu:main"}]
     # Без аргумента — окно 30 дней, конец окна API берёт сам (без to).
     assert 30 * 86400 - 120 < _from_delta(route) < 30 * 86400 + 120
     assert "to" not in _params(route)
@@ -127,14 +129,20 @@ async def test_stats_default_shows_period_buttons(env: Any) -> None:
 
 
 @respx.mock
-async def test_stats_explicit_period_has_no_buttons(env: Any) -> None:
+async def test_stats_explicit_period_keeps_screen_buttons(env: Any) -> None:
     route = mock_stats(EXAMPLE)
     send = mock_telegram_send()
 
     await feed(env.dp, env.bot, message_update("/stats 30"))
 
     assert sent_texts(send) == [EXPECTED_30]
-    assert "reply_markup" not in form(send.calls[-1])
+    keyboard = _keyboard(send)
+    assert [button["callback_data"] for button in keyboard[0]] == [
+        "stats:7",
+        "stats:30",
+        "stats:all",
+    ]
+    assert keyboard[1][0]["callback_data"] == "menu:main"
     assert 30 * 86400 - 120 < _from_delta(route) < 30 * 86400 + 120
 
 
@@ -148,7 +156,7 @@ async def test_stats_seven_days(env: Any, command: str) -> None:
 
     assert sent_texts(send)[-1].startswith("За 7 дней: 12 игр, 5 побед (42%).")
     assert 7 * 86400 - 120 < _from_delta(route) < 7 * 86400 + 120
-    assert "reply_markup" not in form(send.calls[-1])
+    assert _keyboard(send)[-1][0]["callback_data"] == "menu:main"
 
 
 @respx.mock
@@ -161,7 +169,7 @@ async def test_stats_all_time_has_no_from(env: Any, command: str) -> None:
 
     assert sent_texts(send)[-1].startswith("За всё время: 12 игр, 5 побед (42%).")
     assert "from" not in _params(route)
-    assert "reply_markup" not in form(send.calls[-1])
+    assert _keyboard(send)[0][0]["callback_data"] == "stats:7"
 
 
 @respx.mock
@@ -174,7 +182,13 @@ async def test_stats_empty_period(env: Any) -> None:
     await feed(env.dp, env.bot, message_update("/stats 30"))
 
     assert sent_texts(send) == [STATS_NO_GAMES]
-    assert "reply_markup" not in form(send.calls[-1])
+    keyboard = _keyboard(send)
+    assert [button["callback_data"] for button in keyboard[0]] == [
+        "stats:7",
+        "stats:30",
+        "stats:all",
+    ]
+    assert keyboard[-1][0]["callback_data"] == "menu:main"
 
 
 @respx.mock
@@ -185,8 +199,8 @@ async def test_stats_unknown_profile(env: Any) -> None:
     await feed(env.dp, env.bot, message_update("/stats"))
 
     assert sent_texts(send) == [STATS_NO_PROFILE]
-    # Кнопки периодов бессмысленны: профиля нет.
-    assert "reply_markup" not in form(send.calls[-1])
+    # Кнопки периодов бессмысленны: профиля нет, остаётся только возврат.
+    assert _keyboard(send) == [[{"text": "← Назад", "callback_data": "menu:main"}]]
 
 
 @respx.mock
@@ -203,14 +217,27 @@ async def test_stats_api_failure_is_reported(env: Any) -> None:
 async def test_stats_button_switches_period(env: Any) -> None:
     route = mock_stats(EXAMPLE)
     respx.post(f"{TG_BASE}/answerCallbackQuery").mock(return_value=tg_ok())
-    send = mock_telegram_send()
+    edit = respx.post(f"{TG_BASE}/editMessageText").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "result": {
+                    "message_id": 50,
+                    "date": 1_700_000_000,
+                    "chat": {"id": 111, "type": "private"},
+                    "text": "ok",
+                },
+            },
+        )
+    )
 
     await feed(env.dp, env.bot, callback_update("stats:7"))
 
-    assert sent_texts(send)[-1].startswith("За 7 дней: 12 игр, 5 побед (42%).")
+    assert sent_texts(edit)[-1].startswith("За 7 дней: 12 игр, 5 побед (42%).")
     assert 7 * 86400 - 120 < _from_delta(route) < 7 * 86400 + 120
     # Кнопки остаются: можно переключить период ещё раз.
-    assert [button["text"] for button in _keyboard(send)[0]] == [
+    assert [button["text"] for button in _keyboard(edit)[0]] == [
         "7 дней",
         "30 дней",
         "Всё время",

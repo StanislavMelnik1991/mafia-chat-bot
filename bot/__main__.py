@@ -52,10 +52,8 @@ class BotUsername:
 
 
 COMMANDS = (
-    BotCommand(command="start", description="Записаться на игру из анонса"),
-    BotCommand(command="games", description="Ближайшие игры на неделю"),
-    BotCommand(command="stats", description="Моя статистика: игры, победы, роли"),
-    BotCommand(command="cancel", description="Отменить запись"),
+    # В меню Telegram — только вход в клуб: остальное живёт кнопками экранов.
+    BotCommand(command="start", description="Меню клуба"),
 )
 
 

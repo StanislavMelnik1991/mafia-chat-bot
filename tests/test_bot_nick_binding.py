@@ -41,7 +41,11 @@ REG_8 = f"{EVENT_8}/registrations"
 
 CONFIRMATION = (
     "Вы записаны: 07.12, понедельник 19:00, Клуб на Тестовой. "
-    "Если планы изменятся — /cancel."
+    "Если планы изменятся, откройте карточку игры и нажмите «Отменить запись»."
+)
+CARD_REGISTERED = (
+    "Игровой день\n07.12, понедельник\n19:00\nСпорт\nКлуб на Тестовой\n"
+    "Ведущий: Ведущий\n\nВы записаны."
 )
 
 
@@ -90,7 +94,7 @@ async def test_new_player_asked_once_and_nick_saved(env: Any) -> None:
 
     assert post.call_count == 2
     assert json_body(post.calls[-1])["player"] == {"tg_id": 111, "nick": "Волк"}
-    assert sent_texts(send) == [ASK_NAME, CONFIRMATION]
+    assert sent_texts(send) == [ASK_NAME, CONFIRMATION, CARD_REGISTERED]
     # Вопрос прозвучал ровно один раз за весь диалог.
     assert sent_texts(send).count(ASK_NAME) == 1
 
@@ -128,7 +132,8 @@ async def test_second_event_skips_question_when_nick_known(env: Any) -> None:
     assert post_8.called, "регистрация на втором событии должна быть создана"
     assert json_body(post_8.calls[-1])["player"] == {"tg_id": 111}
     assert sent_texts(send).count(ASK_NAME) == 1, "вопрос о нике был только на первом событии"
-    assert sent_texts(send)[-1] == CONFIRMATION
+    assert sent_texts(send)[-2] == CONFIRMATION
+    assert sent_texts(send)[-1] == CARD_REGISTERED
 
 
 @respx.mock
@@ -179,7 +184,8 @@ async def test_existing_player_with_tg_id_and_empty_nick_is_asked(env: Any) -> N
 
     await feed(env.dp, env.bot, message_update("Волк"))
     assert json_body(post.calls[-1])["player"] == {"tg_id": 111, "nick": "Волк"}
-    assert sent_texts(send)[-1] == CONFIRMATION
+    assert sent_texts(send)[-2] == CONFIRMATION
+    assert sent_texts(send)[-1] == CARD_REGISTERED
 
 
 @respx.mock
@@ -201,4 +207,4 @@ async def test_taken_nick_asks_for_another(env: Any) -> None:
 
     await feed(env.dp, env.bot, message_update("Волк2"))
     assert json_body(post.calls[-1])["player"] == {"tg_id": 111, "nick": "Волк2"}
-    assert sent_texts(send)[-1] == CONFIRMATION
+    assert sent_texts(send)[-2] == CONFIRMATION
