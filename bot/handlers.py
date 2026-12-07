@@ -1,4 +1,10 @@
-"""Обработчики лички: deep-link, запись игрока в один шаг, отмена."""
+"""Обработчики лички: кнопочные экраны меню, запись игрока и отмена.
+
+Навигация — inline-кнопки: главное меню → расписание с играми-кнопками →
+карточка игры. Callback-экраны правят текущее сообщение; «message is not
+modified» глотается молча, прочие сбои редактирования уходят новым сообщением
+с тем же экраном. Команды остаются алиасами и открывают те же экраны.
+"""
 
 from __future__ import annotations
 
@@ -7,14 +13,24 @@ import re
 from typing import Any
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from bot.api import ApiClient, ApiError
 from bot.config import Settings
-from bot.schedule import schedule_text
+from bot.menu import (
+    DEFAULT_ORIGIN,
+    ORIGIN_MENUS,
+    back_only,
+    game_screen,
+    main_screen,
+    regs_screen,
+    schedule_screen,
+    stats_keyboard,
+)
 from bot.stats import STATS_DEFAULT, parse_period, stats_answer
 from bot.texts import (
     ALREADY_REGISTERED,
@@ -26,11 +42,10 @@ from bot.texts import (
     CANCEL_FAILED,
     CANCEL_NOTHING,
     EVENT_NOT_FOUND,
-    GREETING,
+    GAME_CLOSED,
     NICK_TAKEN,
     REGISTER_FAILED,
     confirmation_text,
-    event_text,
     looks_like_nick,
     seat_suffix,
 )
@@ -41,6 +56,14 @@ CANCEL_WORDS = ("не смогу", "не смогу прийти", "отмена
 DEEP_LINK_RE = re.compile(r"e_(\d+)")
 # Команды расписания: английские варианты и русская раскладка.
 SCHEDULE_COMMANDS = ("games", "schedule", "игры")
+MENU_MAIN = "menu:main"
+MENU_SCHEDULE = "menu:schedule"
+MENU_REGS = "menu:regs"
+MENU_STATS = "menu:stats"
+GAME_PREFIX = "game:"
+JOIN_PREFIX = "join:"
+CANCEL_PREFIX = "cancel:"
+STATS_PREFIX = "stats:"
 
 
 class Reg(StatesGroup):
@@ -52,19 +75,68 @@ class Reg(StatesGroup):
     waiting_name = State()
 
 
-def join_keyboard(event_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Записаться", callback_data=f"join:{event_id}")]
-        ]
-    )
-
-
 def _event_id_from_raw(raw: str | None) -> int | None:
     if not raw:
         return None
     match = DEEP_LINK_RE.fullmatch(raw.strip())
     return int(match.group(1)) if match else None
+
+
+def _parse_event_origin(raw: str) -> tuple[int, str] | None:
+    """Разбирает ``game:<id>:<origin>`` / ``cancel:<id>:<origin>``."""
+    parts = raw.split(":")
+    if len(parts) != 3 or parts[2] not in ORIGIN_MENUS or not parts[1].isdigit():
+        return None
+    return int(parts[1]), parts[2]
+
+
+def _parse_event_id(raw: str) -> int | None:
+    """Разбирает ``join:<id>``."""
+    parts = raw.split(":")
+    if len(parts) != 2 or not parts[1].isdigit():
+        return None
+    return int(parts[1])
+
+
+async def _ack(callback: CallbackQuery) -> None:
+    """Гасит «часики» у кнопки; сбой ответа не мешает показать экран."""
+    try:
+        await callback.answer()
+    except TelegramAPIError as exc:  # noqa: BLE001 - подтверждение не критично
+        log.debug("answerCallbackQuery: %s", type(exc).__name__)
+
+
+async def _show(
+    callback: CallbackQuery, text: str, keyboard: InlineKeyboardMarkup
+) -> None:
+    """Правит текущее сообщение экраном; «не изменено» — молча, прочее — новым."""
+    target = callback.message
+    if target is None:
+        return
+    try:
+        await target.edit_text(text, reply_markup=keyboard)
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        log.info("экран не отредактирован (%s): шлём новым сообщением", str(exc)[:120])
+        await target.answer(text, reply_markup=keyboard)
+    except TelegramAPIError as exc:
+        log.warning(
+            "экран не отредактирован (%s): шлём новым сообщением", type(exc).__name__
+        )
+        await target.answer(text, reply_markup=keyboard)
+
+
+async def _week_events(api: ApiClient, tg_id: int | None) -> list[dict[str, Any]] | None:
+    """События окна недели для игрока; None — API недоступен."""
+    try:
+        data = await api.schedule(tg_id=tg_id)
+    except ApiError:
+        return None
+    items = data.get("items")
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)]
 
 
 async def _place(api: ApiClient, event_id: int, reg_id: Any) -> int | None:
@@ -91,8 +163,8 @@ async def _confirm(
     settings: Settings,
     event_id: int,
     event: dict[str, Any] | None,
-) -> None:
-    """Единственное сообщение после записи: дата, время, место и /cancel."""
+) -> dict[str, Any]:
+    """Единственное сообщение после записи: дата, время, место и что дальше."""
     if event is None:
         try:
             event = await api.get_event(event_id)
@@ -100,6 +172,26 @@ async def _confirm(
             log.warning("подтверждение: событие %s недоступно, текст без деталей", event_id)
             event = {}
     await message.answer(confirmation_text(event, settings.app_tz))
+    return event
+
+
+async def _send_game(
+    message: Message,
+    api: ApiClient,
+    settings: Settings,
+    event_id: int,
+    origin: str,
+    *,
+    registered: bool | None = None,
+) -> None:
+    """Карточка игры новым сообщением (команды и deep-link)."""
+    try:
+        event = await api.get_event(event_id)
+    except ApiError as exc:
+        await message.answer(EVENT_NOT_FOUND if exc.status_code == 404 else API_UNAVAILABLE)
+        return
+    text, keyboard = game_screen(event, settings.app_tz, origin, registered=registered)
+    await message.answer(text, reply_markup=keyboard)
 
 
 async def on_start(
@@ -109,10 +201,11 @@ async def on_start(
     api: ApiClient,
     settings: Settings,
 ) -> None:
-    """Без payload — приветствие; с payload ``e_<id>`` — карточка события."""
+    """Без payload — главное меню; с payload ``e_<id>`` — карточка игры."""
     await state.clear()
     if not command.args:
-        await message.answer(GREETING)
+        text, keyboard = main_screen()
+        await message.answer(text, reply_markup=keyboard)
         return
 
     event_id = _event_id_from_raw(command.args)
@@ -120,89 +213,179 @@ async def on_start(
         await message.answer(BAD_DEEP_LINK)
         return
 
-    try:
-        event = await api.get_event(event_id)
-    except ApiError as exc:
-        await message.answer(EVENT_NOT_FOUND if exc.status_code == 404 else API_UNAVAILABLE)
-        return
-
     await state.update_data(event_id=event_id)
-    text = event_text(event, settings.app_tz)
-    if str(event.get("status")) == "published":
-        await message.answer(text, reply_markup=join_keyboard(event_id))
-    else:
-        await message.answer(f"{text}\n\nЗапись сейчас недоступна.")
+    await _send_game(message, api, settings, event_id, DEFAULT_ORIGIN)
 
 
 async def on_games(message: Message, api: ApiClient, settings: Settings) -> None:
-    """«/games», «/schedule», «/игры»: расписание недели в личке.
-
-    События берутся из API (окно по умолчанию — неделя от текущего момента),
-    ссылка на пост строится по username канала и message_id публикации.
-    """
+    """«/games», «/schedule», «/игры»: экран расписания с играми-кнопками."""
     user = message.from_user
-    try:
-        data = await api.schedule(tg_id=user.id if user is not None else None)
-    except ApiError:
+    items = await _week_events(api, user.id if user is not None else None)
+    if items is None:
         await message.answer(API_UNAVAILABLE)
         return
-    await message.answer(schedule_text(data.get("items"), settings.app_tz))
+    text, keyboard = schedule_screen(items, settings.app_tz)
+    await message.answer(text, reply_markup=keyboard)
 
 
 async def on_stats(message: Message, command: CommandObject, api: ApiClient) -> None:
-    """«/stats» — своя статистика в личке; аргумент — период.
+    """«/stats» [период] — экран статистики с рядом периодов и «← Назад».
 
-    Без аргумента показываем 30 дней и кнопки «7 дней», «30 дней», «Всё время»;
-    с аргументом (``/stats 30``) — только текст, без кнопок. tg_id берётся из
-    сообщения: чужие профили бот не запрашивает.
+    tg_id берётся из сообщения: чужие профили бот не запрашивает.
     """
     user = message.from_user
     if user is None:
         return
-    key = parse_period(command.args)
-    text, keyboard = await stats_answer(api, user.id, key or STATS_DEFAULT)
-    if key is None and keyboard is not None:
-        await message.answer(text, reply_markup=keyboard)
-    else:
-        await message.answer(text)
+    key = parse_period(command.args) or STATS_DEFAULT
+    text, base = await stats_answer(api, user.id, key)
+    await message.answer(text, reply_markup=stats_keyboard(base))
 
 
 async def on_stats_period(callback: CallbackQuery, api: ApiClient) -> None:
-    """Кнопка периода: пересчитать статистику за выбранное окно."""
-    await callback.answer()
-    target = callback.message
+    """Кнопка периода: пересчитать статистику и перерисовать текущий экран."""
+    await _ack(callback)
     user = callback.from_user
-    if target is None or user is None:
+    if user is None:
         return
-    raw = str(callback.data or "").split(":", 1)[-1]
-    key = parse_period(raw) or STATS_DEFAULT
-    text, keyboard = await stats_answer(api, user.id, key)
-    await target.answer(text, reply_markup=keyboard)
+    key = parse_period(str(callback.data or "").split(":", 1)[-1]) or STATS_DEFAULT
+    text, base = await stats_answer(api, user.id, key)
+    await _show(callback, text, stats_keyboard(base))
+
+
+async def on_menu_main(callback: CallbackQuery) -> None:
+    """Экран «Меню клуба»."""
+    await _ack(callback)
+    text, keyboard = main_screen()
+    await _show(callback, text, keyboard)
+
+
+async def on_menu_schedule(callback: CallbackQuery, api: ApiClient, settings: Settings) -> None:
+    """Экран расписания: игры окна недели кнопками."""
+    await _ack(callback)
+    user = callback.from_user
+    items = await _week_events(api, user.id if user is not None else None)
+    if items is None:
+        await _show(callback, API_UNAVAILABLE, back_only())
+        return
+    text, keyboard = schedule_screen(items, settings.app_tz)
+    await _show(callback, text, keyboard)
+
+
+async def on_menu_regs(callback: CallbackQuery, api: ApiClient, settings: Settings) -> None:
+    """Экран «Мои записи»: только события с активной записью игрока."""
+    await _ack(callback)
+    user = callback.from_user
+    items = await _week_events(api, user.id if user is not None else None)
+    if items is None:
+        await _show(callback, API_UNAVAILABLE, back_only())
+        return
+    text, keyboard = regs_screen(items, settings.app_tz)
+    await _show(callback, text, keyboard)
+
+
+async def on_menu_stats(callback: CallbackQuery, api: ApiClient) -> None:
+    """Экран статистики из главного меню: окно по умолчанию."""
+    await _ack(callback)
+    user = callback.from_user
+    if user is None:
+        return
+    text, base = await stats_answer(api, user.id, STATS_DEFAULT)
+    await _show(callback, text, stats_keyboard(base))
+
+
+async def on_game(callback: CallbackQuery, api: ApiClient, settings: Settings) -> None:
+    """Карточка игры: событие из API, кнопка записи и возврат по origin."""
+    parsed = _parse_event_origin(str(callback.data or ""))
+    await _ack(callback)
+    if parsed is None:
+        return
+    event_id, origin = parsed
+    try:
+        event = await api.get_event(event_id)
+    except ApiError as exc:
+        text = EVENT_NOT_FOUND if exc.status_code == 404 else API_UNAVAILABLE
+        await _show(callback, text, back_only(to=ORIGIN_MENUS[origin]))
+        return
+    text, keyboard = game_screen(event, settings.app_tz, origin)
+    await _show(callback, text, keyboard)
+
+
+async def _cancel_player_registration(api: ApiClient, event_id: int, tg_id: int) -> str:
+    """Отменяет активную запись игрока; возвращает текст исхода для карточки.
+
+    API не отдаёт tg_id участников: идемпотентный POST находит запись по tg_id.
+    Если записи не было, проба её создаёт — тут же удаляем, чтобы не оставить
+    игрока записанным.
+    """
+    try:
+        reg, created = await api.register(
+            event_id,
+            player={"tg_id": tg_id},
+            kind="registered",
+            source="bot_dm",
+        )
+    except ApiError as exc:
+        return CANCEL_NOTHING if exc.status_code == 404 else CANCEL_FAILED
+    reg_id = reg.get("id")
+    if not isinstance(reg_id, int):
+        return CANCEL_NOTHING
+    try:
+        await api.cancel_registration(event_id, reg_id)
+    except ApiError as exc:
+        return CANCEL_NOTHING if exc.status_code == 404 else CANCEL_FAILED
+    return CANCEL_NOTHING if created else CANCEL_DONE
+
+
+async def on_cancel_registration(
+    callback: CallbackQuery, state: FSMContext, api: ApiClient, settings: Settings
+) -> None:
+    """Кнопка «Отменить запись»: DELETE и карточка с итогом и «Записаться»."""
+    parsed = _parse_event_origin(str(callback.data or ""))
+    await _ack(callback)
+    if parsed is None:
+        return
+    event_id, origin = parsed
+    user = callback.from_user
+    try:
+        event = await api.get_event(event_id)
+    except ApiError as exc:
+        text = EVENT_NOT_FOUND if exc.status_code == 404 else API_UNAVAILABLE
+        await _show(callback, text, back_only(to=ORIGIN_MENUS[origin]))
+        return
+    status = await _cancel_player_registration(
+        api, event_id, user.id if user is not None else 0
+    )
+    await state.clear()
+    text, keyboard = game_screen(
+        event, settings.app_tz, origin, status=status, registered=False
+    )
+    await _show(callback, text, keyboard)
+    log.info("cancel: tg_id=%s event=%s (%s)", user.id if user else None, event_id, status)
 
 
 async def on_join(
     callback: CallbackQuery, state: FSMContext, api: ApiClient, settings: Settings
 ) -> None:
     """Кнопка «Записаться»: регистрация сразу, известного игрока не дублируем."""
-    await callback.answer()
+    await _ack(callback)
     target = callback.message
     if target is None:
         return
-    raw = str(callback.data or "")
-    try:
-        event_id = int(raw.split(":", 1)[1])
-    except (IndexError, ValueError):
+    event_id = _parse_event_id(str(callback.data or ""))
+    if event_id is None:
         await target.answer(BAD_DEEP_LINK)
         return
 
     user = callback.from_user
+    if user is None:
+        return
     try:
         event = await api.get_event(event_id)
     except ApiError as exc:
         await target.answer(EVENT_NOT_FOUND if exc.status_code == 404 else API_UNAVAILABLE)
         return
     if str(event.get("status")) != "published":
-        await target.answer("Запись на это событие закрыта.")
+        await target.answer(GAME_CLOSED)
         return
 
     # Подсказку из профиля Telegram не отправляем: иначе новый игрок сразу
@@ -231,8 +414,12 @@ async def on_join(
     brief = reg.get("player")
     brief = brief if isinstance(brief, dict) else {}
     if bool(brief.get("has_nick")):
-        # Ник уже привязан к tg_id: сразу подтверждение, вопросов нет.
-        await _confirm(target, api, settings, event_id, event)
+        # Ник уже привязан к tg_id: сразу подтверждение и карточка, вопросов нет.
+        event = await _confirm(target, api, settings, event_id, event)
+        card, keyboard = game_screen(
+            event, settings.app_tz, DEFAULT_ORIGIN, registered=True
+        )
+        await target.answer(card, reply_markup=keyboard)
         log.info(
             "deep-link: tg_id=%s event=%s ник известен, подтверждение отправлено",
             user.id,
@@ -256,10 +443,12 @@ async def on_name(
     event_id = data.get("event_id")
     if not isinstance(event_id, int):
         await state.clear()
-        await message.answer(GREETING)
+        text, keyboard = main_screen()
+        await message.answer(text, reply_markup=keyboard)
         return
 
-    player: dict[str, Any] = {"tg_id": message.from_user.id}
+    user = message.from_user
+    player: dict[str, Any] = {"tg_id": user.id if user is not None else 0}
     if looks_like_nick(text):
         player["nick"] = text
     else:
@@ -282,16 +471,25 @@ async def on_name(
         # спросим ещё раз. Сигнал в лог — повод разобраться с API.
         log.warning(
             "ник не сохранился на игроке tg_id=%s event=%s: %s",
-            message.from_user.id,
+            player["tg_id"],
             event_id,
             brief,
         )
     await state.set_state(None)
     await state.update_data(event_id=event_id, reg_id=reg.get("id"))
-    await _confirm(message, api, settings, event_id, None)
+    event = await _confirm(message, api, settings, event_id, None)
+    if isinstance(event.get("id"), int):
+        # Карточка после подтверждения: запись видна кнопкой «Отменить запись».
+        card, keyboard = game_screen(
+            event, settings.app_tz, DEFAULT_ORIGIN, registered=True
+        )
+        await message.answer(card, reply_markup=keyboard)
 
 
-async def _cancel(message: Message, args: str | None, state: FSMContext, api: ApiClient) -> None:
+async def _cancel(
+    message: Message, args: str | None, state: FSMContext, api: ApiClient
+) -> None:
+    """Прежняя отмена по состоянию: ``/cancel e_<id>`` и слова «не смогу»."""
     data = await state.get_data()
     from_args = _event_id_from_raw(args)
     event_id = from_args or data.get("event_id")
@@ -299,46 +497,57 @@ async def _cancel(message: Message, args: str | None, state: FSMContext, api: Ap
         await message.answer(CANCEL_ASK_EVENT)
         return
 
+    user = message.from_user
     reg_id = data.get("reg_id")
     if from_args is not None and from_args != data.get("event_id"):
         # /cancel e_<id> про другое событие: reg_id из состояния к нему не относится.
         reg_id = None
-    created_probe = False
-    if not isinstance(reg_id, int):
-        # API не отдаёт tg_id участников: идемпотентный POST находит запись по tg_id.
-        # Подсказку имени не шлём — иначе проба создала бы игроку ник из профиля.
+    await state.clear()
+
+    if isinstance(reg_id, int):
         try:
-            reg, created_probe = await api.register(
-                event_id,
-                player={"tg_id": message.from_user.id},
-                kind="registered",
-                source="bot_dm",
-            )
+            await api.cancel_registration(event_id, reg_id)
         except ApiError as exc:
             await message.answer(CANCEL_NOTHING if exc.status_code == 404 else CANCEL_FAILED)
             return
-        reg_id = reg.get("id")
-
-    if not isinstance(reg_id, int):
-        await state.clear()
-        await message.answer(CANCEL_NOTHING)
+        await message.answer(CANCEL_DONE)
+        log.info(
+            "cancel: tg_id=%s event=%s reg=%s",
+            user.id if user is not None else None,
+            event_id,
+            reg_id,
+        )
         return
 
-    try:
-        await api.cancel_registration(event_id, reg_id)
-    except ApiError as exc:
-        await state.clear()
-        await message.answer(CANCEL_NOTHING if exc.status_code == 404 else CANCEL_FAILED)
-        return
-
-    await state.clear()
-    await message.answer(CANCEL_NOTHING if created_probe else CANCEL_DONE)
-    log.info("cancel: tg_id=%s event=%s reg=%s", message.from_user.id, event_id, reg_id)
+    status = await _cancel_player_registration(
+        api, event_id, user.id if user is not None else 0
+    )
+    await message.answer(status)
+    log.info(
+        "cancel: tg_id=%s event=%s (%s)",
+        user.id if user is not None else None,
+        event_id,
+        status,
+    )
 
 
 async def on_cancel(
-    message: Message, command: CommandObject, state: FSMContext, api: ApiClient
+    message: Message,
+    command: CommandObject,
+    state: FSMContext,
+    api: ApiClient,
+    settings: Settings,
 ) -> None:
+    """«/cancel» без аргумента — экран «Мои записи»; с ``e_<id>`` — отмена."""
+    if not command.args:
+        user = message.from_user
+        items = await _week_events(api, user.id if user is not None else None)
+        if items is None:
+            await message.answer(API_UNAVAILABLE)
+            return
+        text, keyboard = regs_screen(items, settings.app_tz)
+        await message.answer(text, reply_markup=keyboard)
+        return
     await _cancel(message, command.args, state, api)
 
 
@@ -348,7 +557,8 @@ async def on_cannot_come(message: Message, state: FSMContext, api: ApiClient) ->
 
 async def on_other(message: Message) -> None:
     await message.answer(
-        "Не понял. Откройте анонс и нажмите «Записаться» или пришлите /start."
+        "Не понял. Пришлите /start — покажу меню клуба, или откройте анонс и "
+        "нажмите «Записаться»."
     )
 
 
@@ -367,10 +577,16 @@ def build_router() -> Router:
     router.message.register(
         on_stats, Command("stats", ignore_case=True), F.chat.type == "private"
     )
-    router.callback_query.register(on_stats_period, F.data.startswith("stats:"))
-    router.callback_query.register(on_join, F.data.startswith("join:"))
     router.message.register(on_cancel, Command("cancel"))
     router.message.register(on_cannot_come, F.text.lower().in_(CANCEL_WORDS))
+    router.callback_query.register(on_menu_main, F.data == MENU_MAIN)
+    router.callback_query.register(on_menu_schedule, F.data == MENU_SCHEDULE)
+    router.callback_query.register(on_menu_regs, F.data == MENU_REGS)
+    router.callback_query.register(on_menu_stats, F.data == MENU_STATS)
+    router.callback_query.register(on_game, F.data.startswith(GAME_PREFIX))
+    router.callback_query.register(on_cancel_registration, F.data.startswith(CANCEL_PREFIX))
+    router.callback_query.register(on_join, F.data.startswith(JOIN_PREFIX))
+    router.callback_query.register(on_stats_period, F.data.startswith(STATS_PREFIX))
     router.message.register(on_name, Reg.waiting_name, F.text)
     router.message.register(on_other, F.text)
     return router

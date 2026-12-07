@@ -38,7 +38,11 @@ REGISTRATION = f"{REGISTRATIONS}/42"
 # event_json: старт 07.12.2026 19:00+03:00, конца нет, площадка «Клуб на Тестовой».
 CONFIRMATION = (
     "Вы записаны: 07.12, понедельник 19:00, Клуб на Тестовой. "
-    "Если планы изменятся — /cancel."
+    "Если планы изменятся, откройте карточку игры и нажмите «Отменить запись»."
+)
+CARD_REGISTERED = (
+    "Игровой день\n07.12, понедельник\n19:00\nСпорт\nКлуб на Тестовой\n"
+    "Ведущий: Ведущий\n\nВы записаны."
 )
 
 
@@ -80,10 +84,20 @@ async def test_start_deep_link_shows_event_and_join_button(env: Any) -> None:
     await feed(env.dp, env.bot, message_update("/start e_7"))
 
     text = sent_texts(send)[-1]
-    assert text.splitlines() == ["07.12, понедельник", "19:00", "Спорт", "Ведущий: Ведущий"]
+    assert text.splitlines() == [
+        "Игровой день",
+        "07.12, понедельник",
+        "19:00",
+        "Спорт",
+        "Клуб на Тестовой",
+        "Ведущий: Ведущий",
+        "",
+        "Запись открыта.",
+    ]
     markup = json.loads(form(send.calls[-1])["reply_markup"])
     assert markup["inline_keyboard"][0][0]["callback_data"] == "join:7"
     assert markup["inline_keyboard"][0][0]["text"] == "Записаться"
+    assert markup["inline_keyboard"][-1][0]["callback_data"] == "menu:main"
 
 
 @respx.mock
@@ -134,7 +148,7 @@ async def test_join_known_nick_player_gets_single_confirmation(env: Any) -> None
     await feed(env.dp, env.bot, callback_update("join:7"))
 
     assert post.call_count == 1
-    assert sent_texts(send) == [CONFIRMATION]
+    assert sent_texts(send) == [CONFIRMATION, CARD_REGISTERED]
     assert ASK_NAME not in sent_texts(send)
     assert "Во сколько" not in sent_texts(send)[0]
     assert "гост" not in sent_texts(send)[0].lower()
@@ -158,7 +172,7 @@ async def test_join_new_player_asks_nick_then_confirms(env: Any) -> None:
 
     await feed(env.dp, env.bot, message_update("Волк"))
     assert json_body(post.calls[-1])["player"] == {"tg_id": 111, "nick": "Волк"}
-    assert sent_texts(send) == [ASK_NAME, CONFIRMATION]
+    assert sent_texts(send) == [ASK_NAME, CONFIRMATION, CARD_REGISTERED]
 
 
 @respx.mock
@@ -222,7 +236,7 @@ async def test_skip_command_is_gone(env: Any) -> None:
 
 @respx.mock
 async def test_cancel_after_confirmation_deletes_registration(env: Any) -> None:
-    """/cancel сразу после подтверждения: состояние помнит запись."""
+    """Слова «не смогу» сразу после подтверждения: состояние помнит запись."""
     mock_event()
     respx.post(REGISTRATIONS).mock(
         return_value=httpx.Response(
@@ -236,7 +250,7 @@ async def test_cancel_after_confirmation_deletes_registration(env: Any) -> None:
     send = mock_telegram_send()
 
     await feed(env.dp, env.bot, callback_update("join:7"))
-    await feed(env.dp, env.bot, message_update("/cancel"))
+    await feed(env.dp, env.bot, message_update("Не смогу"))
 
     assert delete.called
     assert sent_texts(send)[-1] == CANCEL_DONE
@@ -259,7 +273,7 @@ async def test_cancel_deletes_registration(env: Any) -> None:
 
     await feed(env.dp, env.bot, callback_update("join:7"))
     await feed(env.dp, env.bot, message_update("Игрок"))
-    await feed(env.dp, env.bot, message_update("/cancel"))
+    await feed(env.dp, env.bot, message_update("Не смогу"))
 
     assert delete.called
     assert sent_texts(send)[-1] == CANCEL_DONE

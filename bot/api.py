@@ -7,6 +7,8 @@ from typing import Any
 import httpx
 
 ADMIN_TOKEN_HEADER = "X-Admin-Token"
+# Ресурс статистики игрока в контракте API: /api/players/<tg_id>/<ресурс>.
+PLAYER_STATS_RESOURCE = "stats"
 
 
 class ApiError(Exception):
@@ -100,7 +102,7 @@ class ApiClient:
         *,
         date_from: str | None = None,
     ) -> dict[str, Any]:
-        """Статистика игрока за период: ``GET /api/players/{tg_id}/stats``.
+        """Статистика игрока за период; ``tg_id`` — из сообщения игрока.
 
         Без ``date_from`` — всё время, конец окна API берёт по текущему моменту.
         """
@@ -108,7 +110,9 @@ class ApiClient:
         if date_from is not None:
             params["from"] = date_from
         data = await self._request(
-            "GET", f"/api/players/{tg_id}/stats", params=params
+            "GET",
+            f"/api/players/{tg_id}/{PLAYER_STATS_RESOURCE}",
+            params=params,
         )
         return data if isinstance(data, dict) else {}
 
