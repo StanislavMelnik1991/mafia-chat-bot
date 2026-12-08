@@ -148,8 +148,7 @@ async def test_games_does_not_answer_in_group_chat(env: Any) -> None:
 
     await feed(env.dp, env.bot, update)
 
-    assert sent_texts(send)
-    assert SCHEDULE_TITLE not in sent_texts(send)[-1]
+    assert sent_texts(send) == []
 
 
 @respx.mock

@@ -43,6 +43,7 @@ from bot.texts import (
     CANCEL_NOTHING,
     EVENT_NOT_FOUND,
     GAME_CLOSED,
+    GROUP_ONLY_DM,
     NICK_TAKEN,
     REGISTER_FAILED,
     confirmation_text,
@@ -64,6 +65,13 @@ GAME_PREFIX = "game:"
 JOIN_PREFIX = "join:"
 CANCEL_PREFIX = "cancel:"
 STATS_PREFIX = "stats:"
+
+# Бот держат админом в группе, а Telegram отдаёт админам весь текст чата мимо
+# privacy: любой текст в группе доходил до on_other. Все текстовые ответы —
+# только в личке; кнопки в группе уводят игрока в личный чат.
+IN_PRIVATE = F.chat.type == "private"
+IN_GROUP = F.message.chat.type.in_({"group", "supergroup", "channel"})
+IN_PRIVATE_CB = F.message.chat.type == "private"
 
 
 class Reg(StatesGroup):
@@ -562,31 +570,71 @@ async def on_other(message: Message) -> None:
     )
 
 
+def _callback_event_id(raw: str) -> int | None:
+    """Номер события из данных кнопки: ``join:7``, ``game:7:menu``, ``menu:*``."""
+    parsed = _parse_event_origin(raw)
+    if parsed is not None:
+        return parsed[0]
+    return _parse_event_id(raw)
+
+
+async def on_group_callback(callback: CallbackQuery) -> None:
+    """Кнопка нажата в группе или канале: уводим игрока в личный чат с ботом.
+
+    В группе бот молчит, но кнопки анонса там живые. Регистрировать прямо в
+    чате группы нельзя — вопрос о нике и подтверждение попали бы в общий чат.
+    ``answer(url=...)`` открывает ссылку только нажавшему, без сообщения в чат.
+    """
+    event_id = _callback_event_id(str(callback.data or ""))
+    username = ""
+    try:
+        me = await callback.bot.me()
+    except TelegramAPIError as exc:
+        log.debug("getMe для кнопки в группе: %s", type(exc).__name__)
+        me = None
+    if me is not None:
+        username = me.username or ""
+    url = f"https://t.me/{username}" if username else ""
+    if url and event_id is not None:
+        url = f"{url}?start=e_{event_id}"
+    try:
+        if url:
+            await callback.answer(url=url)
+        else:
+            await callback.answer(GROUP_ONLY_DM, show_alert=True)
+    except TelegramAPIError as exc:
+        log.debug("кнопка в группе не открыта: %s", type(exc).__name__)
+
+
 def build_router() -> Router:
     """Свежий роутер на каждый Dispatcher (aiogram запрещает переиспользование)."""
     router = Router(name="public")
-    router.message.register(on_start, CommandStart())
+    router.message.register(on_start, CommandStart(), IN_PRIVATE)
     # Расписание — только в личке; регистрируем до шагов записи, чтобы команда
     # не попадала в обработчик «пришлите имя».
     router.message.register(
         on_games,
         Command(*SCHEDULE_COMMANDS, ignore_case=True),
-        F.chat.type == "private",
+        IN_PRIVATE,
     )
     # Статистика — только своя и только в личке; команда идёт до шагов записи.
-    router.message.register(
-        on_stats, Command("stats", ignore_case=True), F.chat.type == "private"
+    router.message.register(on_stats, Command("stats", ignore_case=True), IN_PRIVATE)
+    router.message.register(on_cancel, Command("cancel"), IN_PRIVATE)
+    router.message.register(on_cannot_come, F.text.lower().in_(CANCEL_WORDS), IN_PRIVATE)
+    router.callback_query.register(on_menu_main, F.data == MENU_MAIN, IN_PRIVATE_CB)
+    router.callback_query.register(on_menu_schedule, F.data == MENU_SCHEDULE, IN_PRIVATE_CB)
+    router.callback_query.register(on_menu_regs, F.data == MENU_REGS, IN_PRIVATE_CB)
+    router.callback_query.register(on_menu_stats, F.data == MENU_STATS, IN_PRIVATE_CB)
+    router.callback_query.register(on_game, F.data.startswith(GAME_PREFIX), IN_PRIVATE_CB)
+    router.callback_query.register(
+        on_cancel_registration, F.data.startswith(CANCEL_PREFIX), IN_PRIVATE_CB
     )
-    router.message.register(on_cancel, Command("cancel"))
-    router.message.register(on_cannot_come, F.text.lower().in_(CANCEL_WORDS))
-    router.callback_query.register(on_menu_main, F.data == MENU_MAIN)
-    router.callback_query.register(on_menu_schedule, F.data == MENU_SCHEDULE)
-    router.callback_query.register(on_menu_regs, F.data == MENU_REGS)
-    router.callback_query.register(on_menu_stats, F.data == MENU_STATS)
-    router.callback_query.register(on_game, F.data.startswith(GAME_PREFIX))
-    router.callback_query.register(on_cancel_registration, F.data.startswith(CANCEL_PREFIX))
-    router.callback_query.register(on_join, F.data.startswith(JOIN_PREFIX))
-    router.callback_query.register(on_stats_period, F.data.startswith(STATS_PREFIX))
-    router.message.register(on_name, Reg.waiting_name, F.text)
-    router.message.register(on_other, F.text)
+    router.callback_query.register(on_join, F.data.startswith(JOIN_PREFIX), IN_PRIVATE_CB)
+    router.callback_query.register(
+        on_stats_period, F.data.startswith(STATS_PREFIX), IN_PRIVATE_CB
+    )
+    # Кнопки анонса нажаты в группе: в личку, а не регистрация в общем чате.
+    router.callback_query.register(on_group_callback, IN_GROUP)
+    router.message.register(on_name, Reg.waiting_name, F.text, IN_PRIVATE)
+    router.message.register(on_other, F.text, IN_PRIVATE)
     return router

@@ -318,3 +318,64 @@ async def test_cannot_come_text_cancels(env: Any) -> None:
 
     assert delete.called
     assert sent_texts(send)[-1] == CANCEL_DONE
+
+
+# --- Группа: бот админ, ему виден весь текст чата, но отвечать он не должен ---
+
+GROUP_CHAT = {"id": -100500, "type": "group", "title": "Клуб"}
+
+
+def group_text(text: str, *, update_id: int = 1) -> dict[str, Any]:
+    update = message_update(text, update_id=update_id)
+    update["message"]["chat"] = GROUP_CHAT
+    return update
+
+
+def group_click(data: str, *, update_id: int = 2) -> dict[str, Any]:
+    update = callback_update(data, update_id=update_id)
+    update["callback_query"]["message"]["chat"] = GROUP_CHAT
+    return update
+
+
+def mock_get_me(username: str = "public_mafia_bot") -> respx.Route:
+    return respx.post(f"{TG_BASE}/getMe").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "result": {
+                    "id": 42,
+                    "is_bot": True,
+                    "first_name": "Mafia",
+                    "username": username,
+                },
+            },
+        )
+    )
+
+
+@respx.mock
+async def test_group_chatter_gets_no_reply(env: Any) -> None:
+    send = mock_telegram_send()
+
+    chatter = ("привет", "во сколько сбор?", "Не смогу", "/start", "/cancel", "/games")
+    for index, text in enumerate(chatter):
+        await feed(env.dp, env.bot, group_text(text, update_id=index + 1))
+
+    assert sent_texts(send) == []
+
+
+@respx.mock
+async def test_group_join_button_opens_private_chat(env: Any) -> None:
+    mock_get_me()
+    answer = mock_callback_answer()
+    send = mock_telegram_send()
+    register = respx.post(REGISTRATIONS).mock(
+        return_value=httpx.Response(201, json=registration_json(42, "Волк"))
+    )
+
+    await feed(env.dp, env.bot, group_click("join:7"))
+
+    assert not register.called
+    assert sent_texts(send) == []
+    assert form(answer.calls[-1])["url"] == "https://t.me/public_mafia_bot?start=e_7"
